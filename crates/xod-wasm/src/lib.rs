@@ -38,11 +38,21 @@ impl WasmDatabase {
             OpenOptions {
                 password: password.as_deref(),
                 application_key: application_key.as_deref(),
+                allow_locked_properties: true,
             },
         )
         .map_err(|e| JsValue::from_str(&e.to_string()))?;
 
         Ok(WasmDatabase { db })
+    }
+
+    /// Executes a XOD SQL SELECT query and returns `{ columns, rows, warnings }` as JSON.
+    pub fn query_json(&self, sql: &str) -> Result<String, JsValue> {
+        let res = self
+            .db
+            .query(sql, None)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        serde_json::to_string(&res.to_json()).map_err(|e| JsValue::from_str(&e.to_string()))
     }
 
     /// Returns database statistics as pretty JSON.

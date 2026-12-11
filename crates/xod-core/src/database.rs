@@ -18,6 +18,9 @@ pub struct OpenOptions<'a> {
     pub password: Option<&'a str>,
     /// Application-managed property key for `[Crypto(AES256)]` when no database password is set.
     pub application_key: Option<&'a str>,
+    /// When true, `[Crypto(AES256)]` properties that cannot be decrypted are stored as
+    /// [`FieldValue::Locked`] instead of failing `Database::open` (used by SQL `XQ008`).
+    pub allow_locked_properties: bool,
 }
 
 /// High-level summary of an opened database.
@@ -82,6 +85,8 @@ pub enum FieldValue {
     Encrypted {
         decrypted: String,
     },
+    /// Encrypted `[Crypto(AES256)]` value opened without the key (`allow_locked_properties = true`).
+    Locked,
     List(Vec<Option<String>>),
     Map(MapValue),
     SingleRef {
@@ -250,6 +255,9 @@ impl Database {
         let mut tables = BTreeMap::new();
         let mut secrets = Vec::new();
 
+        let allow_locked = options.allow_locked_properties;
+        let has_secret = options.password.is_some() || options.application_key.is_some();
+
         for (table_name, rt) in raw_tables {
             let mut decoded_rows = Vec::with_capacity(rt.rows.len());
             for rr in rt.rows {
@@ -263,7 +271,14 @@ impl Database {
                     };
                     raw_fields.insert(f.name.clone(), raw_scalar);
 
-                    let val = decode_field(&f, &code_index, &decrypter, &mut secrets)?;
+                    let val = decode_field(
+                        &f,
+                        &code_index,
+                        &decrypter,
+                        &mut secrets,
+                        allow_locked,
+                        has_secret,
+                    )?;
                     fields.push((f.name, val));
                 }
                 decoded_rows.push(Row {
@@ -304,6 +319,15 @@ impl Database {
             indexes,
             secrets,
         })
+    }
+
+    /// Executes a XOD SQL `SELECT` query against this database (PLAN-045).
+    pub fn query(
+        &self,
+        sql: &str,
+        schema: Option<&crate::sql::types::DatabaseSqlSchema>,
+    ) -> std::result::Result<crate::sql::SqlResult, crate::sql::SqlError> {
+        crate::sql::execute_sql(self, sql, schema)
     }
 
     /// Returns high-level statistics for this database.
@@ -488,6 +512,8 @@ fn decode_field(
     code_index: &HashMap<String, (String, usize)>,
     decrypter: &PropertyDecrypter,
     secrets: &mut Vec<String>,
+    allow_locked: bool,
+    has_secret: bool,
 ) -> Result<FieldValue> {
     if let Some(ref_type) = f.attr("refType") {
         if f.attr("collType").is_some() {
@@ -550,6 +576,18 @@ fn decode_field(
         return Ok(FieldValue::Cdata(text));
     }
     if text.starts_with("enc:aes256") {
+        if allow_locked {
+            if !has_secret {
+                return Ok(FieldValue::Locked);
+            }
+            return match decrypter.decrypt(&text) {
+                Ok(decrypted) => {
+                    secrets.push(decrypted.clone());
+                    Ok(FieldValue::Encrypted { decrypted })
+                }
+                Err(_) => Ok(FieldValue::Locked),
+            };
+        }
         let decrypted = decrypter.decrypt(&text)?;
         secrets.push(decrypted.clone());
         return Ok(FieldValue::Encrypted { decrypted });
@@ -583,7 +621,9 @@ fn field_to_conformance_json(col_type: Option<&ColumnType>, val: &FieldValue) ->
         FieldValue::Null => JsonValue::Null,
         FieldValue::Scalar(s) => JsonValue::String(canonical_scalar(col_type, s)),
         FieldValue::Cdata(s) => json!({ "cdata": s }),
-        FieldValue::Encrypted { .. } => JsonValue::String("enc:aes256:<ciphertext>".to_string()),
+        FieldValue::Encrypted { .. } | FieldValue::Locked => {
+            JsonValue::String("enc:aes256:<ciphertext>".to_string())
+        }
         FieldValue::List(items) => {
             let arr: Vec<JsonValue> = items
                 .iter()

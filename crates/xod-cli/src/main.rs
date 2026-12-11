@@ -6,12 +6,13 @@ use xod_core::OpenOptions;
 use xod_fs::open_dir;
 
 fn usage() {
-    eprintln!("xod-rs — inspect and verify XOD databases");
+    eprintln!("xod-rs — inspect, verify, and query XOD databases");
     eprintln!();
     eprintln!("Usage:");
     eprintln!("  xod-rs stats  <dir> [--password <pw>] [--app-key <key>]");
     eprintln!("  xod-rs verify <dir> [--password <pw>] [--app-key <key>]");
     eprintln!("  xod-rs dump   <dir> [--password <pw>] [--app-key <key>]");
+    eprintln!("  xod-rs query  <dir> <sql> [--password <pw>] [--app-key <key>]");
 }
 
 fn main() -> ExitCode {
@@ -23,10 +24,21 @@ fn main() -> ExitCode {
 
     let cmd = args[0].as_str();
     let dir = PathBuf::from(&args[1]);
+    let mut sql_arg: Option<String> = None;
     let mut password: Option<String> = None;
     let mut app_key: Option<String> = None;
 
     let mut i = 2;
+    if cmd == "query" {
+        if i >= args.len() {
+            eprintln!("error: query requires a SQL string");
+            usage();
+            return ExitCode::from(2);
+        }
+        sql_arg = Some(args[i].clone());
+        i += 1;
+    }
+
     while i < args.len() {
         match args[i].as_str() {
             "--password" => {
@@ -59,6 +71,7 @@ fn main() -> ExitCode {
         OpenOptions {
             password: password.as_deref(),
             application_key: app_key.as_deref(),
+            allow_locked_properties: cmd == "query",
         },
     ) {
         Ok(db) => db,
@@ -87,6 +100,19 @@ fn main() -> ExitCode {
             let content = db.to_conformance_json(None);
             println!("{}", serde_json::to_string_pretty(&content).unwrap());
             ExitCode::SUCCESS
+        }
+        "query" => {
+            let sql = sql_arg.as_deref().unwrap();
+            match db.query(sql, None) {
+                Ok(res) => {
+                    println!("{}", serde_json::to_string_pretty(&res.to_json()).unwrap());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         other => {
             eprintln!("error: unknown command '{other}'");

@@ -5,6 +5,7 @@ pub mod dom;
 pub mod error;
 pub mod index;
 pub mod schema;
+pub mod sql;
 pub mod storage;
 
 pub use codec::Encoding;

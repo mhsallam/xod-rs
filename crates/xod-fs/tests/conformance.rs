@@ -48,6 +48,7 @@ fn assert_fixture(
         OpenOptions {
             password,
             application_key: app_key,
+            allow_locked_properties: false,
         },
     )
     .unwrap_or_else(|e| panic!("fixture '{name}' failed to open: {e}"));
@@ -141,6 +142,7 @@ fn conformance_password_wrong_password_fails() {
         OpenOptions {
             password: Some("wrong-password"),
             application_key: None,
+            allow_locked_properties: false,
         },
     );
     assert!(res.is_err(), "wrong password must fail decryption");
