@@ -64,3 +64,39 @@ fn parse_element(v: &Value) -> Result<Element> {
     el.cdata = obj.get("$cdata").and_then(Value::as_bool).unwrap_or(false);
     Ok(el)
 }
+
+/// Serializes an [`Element`] tree into XOD's JSON `$root` envelope (PLAN-046 section 4.3).
+pub fn write_json(root: &Element) -> Result<Vec<u8>> {
+    let mut envelope = serde_json::Map::new();
+    envelope.insert("$root".to_string(), element_to_json(root));
+    serde_json::to_vec(&Value::Object(envelope)).map_err(|e| XodError::Codec {
+        encoding: "json",
+        message: e.to_string(),
+    })
+}
+
+fn element_to_json(el: &Element) -> Value {
+    let mut obj = serde_json::Map::new();
+    obj.insert("$name".to_string(), Value::String(el.name.clone()));
+    if !el.attrs.is_empty() {
+        let mut attrs = serde_json::Map::new();
+        for (k, v) in &el.attrs {
+            attrs.insert(k.clone(), Value::String(v.clone()));
+        }
+        obj.insert("$attrs".to_string(), Value::Object(attrs));
+    }
+    if !el.children.is_empty() {
+        obj.insert(
+            "$children".to_string(),
+            Value::Array(el.children.iter().map(element_to_json).collect()),
+        );
+    } else {
+        if let Some(ref text) = el.text {
+            obj.insert("$value".to_string(), Value::String(text.clone()));
+        }
+        if el.cdata {
+            obj.insert("$cdata".to_string(), Value::Bool(true));
+        }
+    }
+    Value::Object(obj)
+}

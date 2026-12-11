@@ -1,6 +1,6 @@
-use std::io::Read;
+use std::io::{Read, Write};
 
-use crate::codec::{read_i32_le, read_leb128_str};
+use crate::codec::{read_i32_le, read_leb128_str, write_i32_le, write_leb128_str};
 use crate::dom::Element;
 use crate::error::{Result, XodError};
 
@@ -14,7 +14,7 @@ pub fn parse_binary(buf: &[u8]) -> Result<Option<Element>> {
     }
 
     let mut decompressed = Vec::new();
-    let mut reader = brotli_decompressor::Decompressor::new(&buf[5..], 4096);
+    let mut reader = brotli::Decompressor::new(&buf[5..], 4096);
     reader
         .read_to_end(&mut decompressed)
         .map_err(|e| bin_err(format!("brotli decompression failed: {e}")))?;
@@ -39,6 +39,51 @@ pub fn parse_binary(buf: &[u8]) -> Result<Option<Element>> {
         )));
     }
     Ok(root)
+}
+
+/// Serializes an [`Element`] tree to XOD Binary (`XODB\x02` + Brotli, PLAN-046 section 4.4).
+pub fn write_binary(root: &Element) -> Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(256);
+    raw.push(1u8); // has_root = 1
+    write_element(root, &mut raw);
+
+    let mut out = Vec::with_capacity(5 + raw.len() / 2);
+    out.extend_from_slice(b"XODB");
+    out.push(2u8);
+    {
+        let mut comp = brotli::CompressorWriter::new(&mut out, 4096, 4, 22);
+        comp.write_all(&raw)
+            .map_err(|e| bin_err(format!("brotli compression failed: {e}")))?;
+        comp.flush()
+            .map_err(|e| bin_err(format!("brotli flush failed: {e}")))?;
+    }
+    Ok(out)
+}
+
+fn write_element(el: &Element, out: &mut Vec<u8>) {
+    write_leb128_str(out, &el.name);
+    write_i32_le(out, el.attrs.len() as i32);
+    for (k, v) in &el.attrs {
+        write_leb128_str(out, k);
+        write_leb128_str(out, v);
+    }
+    if !el.children.is_empty() {
+        write_i32_le(out, el.children.len() as i32);
+        for c in &el.children {
+            write_element(c, out);
+        }
+    } else {
+        write_i32_le(out, 0);
+        if el.cdata {
+            out.push(2u8);
+            write_leb128_str(out, el.text.as_deref().unwrap_or(""));
+        } else if let Some(ref text) = el.text {
+            out.push(1u8);
+            write_leb128_str(out, text);
+        } else {
+            out.push(0u8);
+        }
+    }
 }
 
 fn read_element(buf: &[u8], pos: &mut usize) -> Result<Element> {

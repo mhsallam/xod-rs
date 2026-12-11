@@ -54,6 +54,33 @@ fn aes_256_gcm_open(key: &[u8; 32], payload: &[u8], aad: &[u8]) -> Result<Vec<u8
     Ok(buf)
 }
 
+/// Wraps plaintext bytes in XOD's `XODENC2\0` AES-256-GCM envelope (PLAN-046 section 3.2).
+///
+/// `salt` and `nonce` are supplied by the caller so `xod-core` remains deterministic and
+/// free of OS RNG dependencies on `wasm32-unknown-unknown`.
+pub fn encrypt_file_xodenc2(
+    plain: &[u8],
+    password: &str,
+    salt: [u8; 16],
+    nonce: [u8; 12],
+) -> Result<Vec<u8>> {
+    let passphrase = password_passphrase(password);
+    let key = derive_pbkdf2_sha256(&passphrase, &salt);
+    let cipher = Aes256Gcm::new_from_slice(&key)
+        .map_err(|_| XodError::Crypto("invalid AES-256 key length".to_string()))?;
+    let mut ct = plain.to_vec();
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), FILE_ENC_MAGIC, &mut ct)
+        .map_err(|_| XodError::Crypto("AES-256-GCM encryption failed".to_string()))?;
+    let mut out = Vec::with_capacity(8 + 16 + 12 + 16 + ct.len());
+    out.extend_from_slice(FILE_ENC_MAGIC);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(tag.as_slice());
+    out.extend_from_slice(&ct);
+    Ok(out)
+}
+
 /// Unwraps `XODENC2\0` whole-file encryption envelopes (PLAN-046 section 3.2).
 ///
 /// Derived PBKDF2 keys are cached per 16-byte salt so reading a database with

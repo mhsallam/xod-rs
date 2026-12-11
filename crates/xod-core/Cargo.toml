@@ -10,7 +10,7 @@ description = "Storage-abstracted, WASM-ready core reader for the XOD embedded d
 [dependencies]
 aes-gcm.workspace = true
 base64.workspace = true
-brotli-decompressor.workspace = true
+brotli.workspace = true
 hmac.workspace = true
 pbkdf2.workspace = true
 rust_decimal.workspace = true

@@ -1,30 +1,58 @@
+mod bench;
+
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use xod_core::OpenOptions;
-use xod_fs::{open_path, pack_dir_to_xodx, unpack_xodx_to_dir};
+use xod_core::{write_database, Encoding, OpenOptions, WriteOptions};
+use xod_fs::{open_path, pack_dir_to_xodx, unpack_xodx_to_dir, FsStorage};
 
 fn usage() {
-    eprintln!("xod-rs — inspect, verify, query, and pack XOD databases");
+    eprintln!("xod-rs — inspect, verify, query, convert, and pack XOD databases");
     eprintln!();
     eprintln!("Usage:");
-    eprintln!("  xod-rs stats  <dir|file.xodx> [--password <pw>] [--app-key <key>]");
-    eprintln!("  xod-rs verify <dir|file.xodx> [--password <pw>] [--app-key <key>]");
-    eprintln!("  xod-rs dump   <dir|file.xodx> [--password <pw>] [--app-key <key>]");
-    eprintln!("  xod-rs query  <dir|file.xodx> <sql> [--password <pw>] [--app-key <key>]");
-    eprintln!("  xod-rs pack   <dir> <out.xodx>");
-    eprintln!("  xod-rs unpack <in.xodx> <out-dir>");
+    eprintln!("  xod-rs stats   <dir|file.xodx> [--password <pw>] [--app-key <key>]");
+    eprintln!("  xod-rs verify  <dir|file.xodx> [--password <pw>] [--app-key <key>]");
+    eprintln!("  xod-rs dump    <dir|file.xodx> [--password <pw>] [--app-key <key>]");
+    eprintln!("  xod-rs query   <dir|file.xodx> <sql> [--password <pw>] [--app-key <key>]");
+    eprintln!("  xod-rs convert <src> <dst-dir> --format xml|json|binary [--password <pw>] [--app-key <key>]");
+    eprintln!("  xod-rs pack    <dir> <out.xodx>");
+    eprintln!("  xod-rs unpack  <in.xodx> <out-dir>");
+    eprintln!("  xod-rs bench   [--rows <n>]");
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
-    if args.len() < 2 {
+    if args.is_empty() {
         usage();
         return ExitCode::from(2);
     }
 
     let cmd = args[0].as_str();
+
+    if cmd == "bench" {
+        let mut rows = 10_000usize;
+        if args.len() == 3 && args[1] == "--rows" {
+            rows = match args[2].parse() {
+                Ok(n) if n > 0 => n,
+                _ => {
+                    eprintln!("error: --rows must be a positive integer");
+                    return ExitCode::from(2);
+                }
+            };
+        } else if args.len() != 1 {
+            usage();
+            return ExitCode::from(2);
+        }
+        let results = bench::run_bench(rows);
+        println!("{}", serde_json::to_string_pretty(&results).unwrap());
+        return ExitCode::SUCCESS;
+    }
+
+    if args.len() < 2 {
+        usage();
+        return ExitCode::from(2);
+    }
 
     if cmd == "pack" {
         if args.len() != 3 {
@@ -62,6 +90,8 @@ fn main() -> ExitCode {
 
     let target = PathBuf::from(&args[1]);
     let mut sql_arg: Option<String> = None;
+    let mut dst_dir: Option<PathBuf> = None;
+    let mut format = Encoding::Xml;
     let mut password: Option<String> = None;
     let mut app_key: Option<String> = None;
 
@@ -73,6 +103,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
         sql_arg = Some(args[i].clone());
+        i += 1;
+    } else if cmd == "convert" {
+        if i >= args.len() {
+            eprintln!("error: convert requires a destination directory");
+            usage();
+            return ExitCode::from(2);
+        }
+        dst_dir = Some(PathBuf::from(&args[i]));
         i += 1;
     }
 
@@ -93,6 +131,22 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
                 app_key = Some(args[i].clone());
+            }
+            "--format" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --format requires xml, json, or binary");
+                    return ExitCode::from(2);
+                }
+                format = match args[i].to_ascii_lowercase().as_str() {
+                    "xml" => Encoding::Xml,
+                    "json" => Encoding::Json,
+                    "binary" => Encoding::Binary,
+                    other => {
+                        eprintln!("error: unknown format '{other}'");
+                        return ExitCode::from(2);
+                    }
+                };
             }
             other => {
                 eprintln!("error: unknown option '{other}'");
@@ -143,6 +197,23 @@ fn main() -> ExitCode {
             match db.query(sql, None) {
                 Ok(res) => {
                     println!("{}", serde_json::to_string_pretty(&res.to_json()).unwrap());
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        "convert" => {
+            let mut out = FsStorage::new(dst_dir.unwrap());
+            let opts = WriteOptions {
+                encoding: format,
+                ..WriteOptions::default()
+            };
+            match write_database(&db, &mut out, &opts, None) {
+                Ok(stats) => {
+                    println!("{}", serde_json::to_string_pretty(&stats).unwrap());
                     ExitCode::SUCCESS
                 }
                 Err(e) => {

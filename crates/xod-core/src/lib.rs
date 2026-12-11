@@ -8,22 +8,24 @@ pub mod index;
 pub mod schema;
 pub mod sql;
 pub mod storage;
+pub mod writer;
 
 pub use archive::{pack_xodx, unpack_xodx, ZipStorage};
-
-pub use codec::Encoding;
+pub use codec::{write_doc, Encoding};
+pub use crypto::encrypt_file_xodenc2;
 pub use database::{
     Database, DatabaseStats, FieldValue, MapValue, OpenOptions, Row, RowRef, Table, TableStats,
     VerificationReport,
 };
 pub use dom::Element;
 pub use error::{Result, XodError};
-pub use index::{norm_key, read_index, IndexForm, TableIndex};
+pub use index::{norm_key, read_index, write_index_v2, IndexForm, TableIndex};
 pub use schema::{
     parse_column_types_json, parse_schema_manifest, ColumnType, DatabaseColumnTypes,
     TableColumnTypes,
 };
-pub use storage::{MemoryStorage, StorageBackend};
+pub use storage::{MemoryStorage, StorageBackend, WritableStorage};
+pub use writer::{write_database, DatabaseBuilder, WriteOptions, WriteStats};
 
 #[cfg(test)]
 mod tests {

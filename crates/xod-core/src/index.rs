@@ -1,7 +1,10 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::codec::{parse_doc, read_i32_le, read_i64_le, read_leb128_str};
+use crate::codec::{
+    parse_doc, read_i32_le, read_i64_le, read_leb128_str, write_i32_le, write_i64_le,
+    write_leb128_str,
+};
 use crate::error::{Result, XodError};
 use crate::schema::ColumnType;
 
@@ -219,6 +222,60 @@ pub fn read_index(file: &str, raw: &[u8]) -> Result<TableIndex> {
         zone,
         marker: Some(marker),
     })
+}
+
+/// Writes a v2 `XIDX2` binary index (`marker = -5`, PLAN-046 section 8.1).
+///
+/// `generation` must be non-zero. Every property block is framed with exact `entries`,
+/// `min`, `max`, and byte length, and the file ends with an op-3 end-of-flush record.
+pub fn write_index_v2(
+    generation: i64,
+    zone: &str,
+    properties: &BTreeMap<String, BTreeMap<String, BTreeSet<String>>>,
+) -> Vec<u8> {
+    let generation = if generation == 0 { 1 } else { generation };
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(XIDX2_HEADER);
+    write_i32_le(&mut out, -5);
+    write_i64_le(&mut out, generation);
+    write_leb128_str(&mut out, zone);
+    write_i32_le(&mut out, properties.len() as i32);
+
+    for (prop, bucket) in properties {
+        let mut keys: Vec<&String> = bucket
+            .iter()
+            .filter(|(_, codes)| !codes.is_empty())
+            .map(|(k, _)| k)
+            .collect();
+        keys.sort_by(|a, b| ordinal_cmp(a, b));
+
+        let mut block = Vec::new();
+        for k in &keys {
+            let codes = &bucket[*k];
+            write_leb128_str(&mut block, k);
+            write_i32_le(&mut block, codes.len() as i32);
+            for code in codes {
+                write_leb128_str(&mut block, code);
+            }
+        }
+
+        let min = keys.first().map(|s| s.as_str()).unwrap_or("");
+        let max = keys.last().map(|s| s.as_str()).unwrap_or("");
+
+        write_leb128_str(&mut out, prop);
+        write_i32_le(&mut out, keys.len() as i32);
+        write_leb128_str(&mut out, min);
+        write_leb128_str(&mut out, max);
+        write_i32_le(&mut out, block.len() as i32);
+        out.extend_from_slice(&block);
+    }
+
+    // End-of-flush record (op = 3, empty prop/key/code)
+    out.push(3u8);
+    write_leb128_str(&mut out, "");
+    write_leb128_str(&mut out, "");
+    write_leb128_str(&mut out, "");
+    out
 }
 
 /// Normalizes a scalar property value into its index key (PLAN-046 section 8.3).

@@ -118,6 +118,14 @@ pub struct Table {
     pub pages: usize,
     pub rows: Vec<Row>,
     pub manifest: Option<TableColumnTypes>,
+    code_to_index: HashMap<String, usize>,
+}
+
+impl Table {
+    /// Looks up a row's zero-based index in `rows` by its `"page.row"` code in O(1).
+    pub fn row_index_by_code(&self, code: &str) -> Option<usize> {
+        self.code_to_index.get(code).copied()
+    }
 }
 
 /// An opened, read-only XOD database.
@@ -289,6 +297,10 @@ impl Database {
                     raw_fields,
                 });
             }
+            let mut code_to_index = HashMap::with_capacity(decoded_rows.len());
+            for (idx, r) in decoded_rows.iter().enumerate() {
+                code_to_index.insert(r.code.clone(), idx);
+            }
             tables.insert(
                 table_name.clone(),
                 Table {
@@ -296,6 +308,7 @@ impl Database {
                     pages: rt.pages,
                     rows: decoded_rows,
                     manifest: rt.manifest,
+                    code_to_index,
                 },
             );
         }

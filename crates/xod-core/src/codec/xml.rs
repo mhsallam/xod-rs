@@ -266,3 +266,78 @@ fn unescape_entities(input: &str) -> Result<String> {
     out.push_str(rest);
     Ok(out)
 }
+
+/// Serializes an [`Element`] tree to a XOD XML document (PLAN-046 section 4.2).
+pub fn write_xml(root: &Element) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    write_element(root, &mut out);
+    out
+}
+
+fn write_element(el: &Element, out: &mut String) {
+    out.push('<');
+    out.push_str(&el.name);
+    for (k, v) in &el.attrs {
+        out.push(' ');
+        out.push_str(k);
+        out.push_str("=\"");
+        escape_xml_attr(v, out);
+        out.push('"');
+    }
+    if el.children.is_empty() && el.text.is_none() && !el.cdata {
+        out.push_str(" />");
+        return;
+    }
+    out.push('>');
+    if !el.children.is_empty() {
+        for c in &el.children {
+            write_element(c, out);
+        }
+    } else if el.cdata {
+        let text = el.text.as_deref().unwrap_or("");
+        out.push_str("<![CDATA[");
+        out.push_str(&text.replace("]]>", "]]]]><![CDATA[>"));
+        out.push_str("]]>");
+    } else if let Some(ref text) = el.text {
+        escape_xml_text(text, out);
+    }
+    out.push_str("</");
+    out.push_str(&el.name);
+    out.push('>');
+}
+
+fn escape_xml_attr(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\r' => out.push_str("&#xD;"),
+            '\n' => out.push_str("&#xA;"),
+            '\t' => out.push_str("&#x9;"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "&#x{:X};", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+fn escape_xml_text(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\r' => out.push_str("&#xD;"),
+            c if (c as u32) < 0x20 && c != '\n' && c != '\t' => {
+                use std::fmt::Write;
+                let _ = write!(out, "&#x{:X};", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+}

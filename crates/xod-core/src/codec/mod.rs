@@ -14,6 +14,24 @@ pub enum Encoding {
     Binary,
 }
 
+impl Encoding {
+    pub fn format_attr(self) -> &'static str {
+        match self {
+            Self::Xml => "Xml",
+            Self::Json => "Json",
+            Self::Binary => "Binary",
+        }
+    }
+
+    pub fn root_extension(self) -> &'static str {
+        match self {
+            Self::Xml => "xod",
+            Self::Json => "xodj",
+            Self::Binary => "xodb",
+        }
+    }
+}
+
 /// Detects the encoding of a decrypted XOD document buffer (PLAN-046 section 3).
 pub fn detect(buf: &[u8]) -> Encoding {
     if buf.len() >= 5 && &buf[0..4] == b"XODB" {
@@ -45,6 +63,42 @@ pub fn parse_doc(buf: &[u8]) -> Result<(Encoding, Option<Element>)> {
         }
     };
     Ok((encoding, root))
+}
+
+/// Encodes a root [`Element`] into bytes using the given [`Encoding`].
+pub fn write_doc(root: &Element, encoding: Encoding) -> Result<Vec<u8>> {
+    match encoding {
+        Encoding::Xml => Ok(xml::write_xml(root).into_bytes()),
+        Encoding::Json => json::write_json(root),
+        Encoding::Binary => binary::write_binary(root),
+    }
+}
+
+/// Writes a .NET `BinaryWriter.Write(string)` (7-bit LEB128 byte length + UTF-8 bytes).
+pub fn write_leb128_str(out: &mut Vec<u8>, s: &str) {
+    let mut len = s.len();
+    loop {
+        let mut byte = (len & 0x7f) as u8;
+        len >>= 7;
+        if len != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if len == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// Writes a little-endian `i32`.
+pub fn write_i32_le(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// Writes a little-endian `i64`.
+pub fn write_i64_le(out: &mut Vec<u8>, v: i64) {
+    out.extend_from_slice(&v.to_le_bytes());
 }
 
 /// Reads a .NET `BinaryWriter.Write(string)` (7-bit LEB128 byte length + UTF-8 bytes).

@@ -18,6 +18,12 @@ pub trait StorageBackend {
     fn exists(&self, name: &str) -> bool;
 }
 
+/// Writable file storage for persisting a XOD database.
+pub trait WritableStorage {
+    /// Atomically writes `bytes` to `name` inside the database root.
+    fn write_file(&mut self, name: &str, bytes: &[u8]) -> Result<()>;
+}
+
 /// In-memory [`StorageBackend`] backed by a map of filename -> bytes.
 ///
 /// Used by unit tests and `xod-wasm`.
@@ -61,5 +67,12 @@ impl StorageBackend for MemoryStorage {
 
     fn exists(&self, name: &str) -> bool {
         self.files.contains_key(name)
+    }
+}
+
+impl WritableStorage for MemoryStorage {
+    fn write_file(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.files.insert(name.to_string(), bytes.to_vec());
+        Ok(())
     }
 }

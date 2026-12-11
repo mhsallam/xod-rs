@@ -2,7 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use xod_core::{
-    pack_xodx, unpack_xodx, Database, OpenOptions, Result, StorageBackend, XodError, ZipStorage,
+    pack_xodx, unpack_xodx, Database, OpenOptions, Result, StorageBackend, WritableStorage,
+    XodError, ZipStorage,
 };
 
 /// Local filesystem [`StorageBackend`] rooted at a XOD database directory.
@@ -54,6 +55,26 @@ impl StorageBackend for FsStorage {
 
     fn exists(&self, name: &str) -> bool {
         self.root.join(name).is_file()
+    }
+}
+
+impl WritableStorage for FsStorage {
+    fn write_file(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        fs::create_dir_all(&self.root).map_err(|e| XodError::Storage {
+            file: self.root.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let final_path = self.root.join(name);
+        let tmp_path = self.root.join(format!("{name}.tmp"));
+        fs::write(&tmp_path, bytes).map_err(|e| XodError::Storage {
+            file: name.to_string(),
+            message: format!("failed writing temp file: {e}"),
+        })?;
+        fs::rename(&tmp_path, &final_path).map_err(|e| XodError::Storage {
+            file: name.to_string(),
+            message: format!("failed renaming temp file: {e}"),
+        })?;
+        Ok(())
     }
 }
 

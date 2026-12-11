@@ -17,7 +17,7 @@ rust-version = "1.80"
 [workspace.dependencies]
 aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc"] }
 base64 = "0.22"
-brotli-decompressor = "5.0"
+brotli = { version = "7.0", default-features = false, features = ["std"] }
 hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 rust_decimal = { version = "1.36", default-features = false, features = ["std"] }

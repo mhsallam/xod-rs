@@ -6,6 +6,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 use crate::database::{Database, FieldValue, Row};
+use crate::index::norm_key;
 use crate::schema::ColumnType;
 use crate::sql::ast::*;
 use crate::sql::datetime::{SqlDate, SqlInterval, SqlTime, SqlTimestamp, SqlTimestampTz};
@@ -294,13 +295,36 @@ fn eval_query(
                 .clone()
                 .unwrap_or_else(|| table_name.rsplit('.').next().unwrap_or(&table_name).to_string());
             let table = &ctx.db.tables[&table_name];
-            for idx in 0..table.rows.len() {
-                rows.push(ScopeRow {
-                    rows: vec![SourceRow::TableRow {
-                        table_name: table_name.clone(),
-                        row_idx: idx,
-                    }],
-                });
+
+            // Index fast-path (PLAN-045 §10): for a single-table query with an equality conjunct
+            // on an indexed column whose manifest type is known, narrow candidate rows via .xidx.
+            let candidate_indices = if query.joins.is_empty() {
+                query
+                    .where_clause
+                    .as_ref()
+                    .and_then(|w| try_index_lookup(ctx, &table_name, &bind_alias, w))
+            } else {
+                None
+            };
+
+            if let Some(indices) = candidate_indices {
+                for idx in indices {
+                    rows.push(ScopeRow {
+                        rows: vec![SourceRow::TableRow {
+                            table_name: table_name.clone(),
+                            row_idx: idx,
+                        }],
+                    });
+                }
+            } else {
+                for idx in 0..table.rows.len() {
+                    rows.push(ScopeRow {
+                        rows: vec![SourceRow::TableRow {
+                            table_name: table_name.clone(),
+                            row_idx: idx,
+                        }],
+                    });
+                }
             }
             bindings.push(SourceBinding::Table {
                 alias: bind_alias,
@@ -692,6 +716,112 @@ fn eval_query(
         rows: final_rows,
         warnings: Vec::new(),
     })
+}
+
+fn try_index_lookup(
+    ctx: &EvalContext<'_>,
+    table_name: &str,
+    alias: &str,
+    expr: &Expr,
+) -> Option<Vec<usize>> {
+    let idx = ctx.db.indexes.get(table_name)?;
+    let table = ctx.db.tables.get(table_name)?;
+    let manifest = table.manifest.as_ref()?;
+
+    let mut conjuncts = Vec::new();
+    collect_and_conjuncts(expr, &mut conjuncts);
+
+    let mut best: Option<Vec<usize>> = None;
+    for c in conjuncts {
+        let Expr::Binary {
+            op: BinOp::Eq,
+            left,
+            right,
+        } = c
+        else {
+            continue;
+        };
+        let (col_name, lit_text) = match (extract_col_name(left, alias), extract_literal_text(right)) {
+            (Some(c), Some(l)) => (c, l),
+            _ => match (extract_col_name(right, alias), extract_literal_text(left)) {
+                (Some(c), Some(l)) => (c, l),
+                _ => continue,
+            },
+        };
+
+        // Find matching indexed property (case-insensitive)
+        let Some((prop_name, bucket)) = idx
+            .properties
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(col_name))
+        else {
+            continue;
+        };
+        let Some(col_type) = manifest.get(prop_name) else {
+            continue;
+        };
+        let Ok(Some(key)) = norm_key(col_type, Some(&lit_text), idx.version) else {
+            continue;
+        };
+
+        let mut matched: Vec<usize> = match bucket.get(&key) {
+            Some(codes) => codes
+                .iter()
+                .filter_map(|code| table.row_index_by_code(code))
+                .collect(),
+            None => Vec::new(),
+        };
+        matched.sort_unstable();
+        let is_smaller = match &best {
+            None => true,
+            Some(b) => matched.len() < b.len(),
+        };
+        if is_smaller {
+            best = Some(matched);
+        }
+    }
+    best
+}
+
+fn collect_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if let Expr::Binary {
+        op: BinOp::And,
+        left,
+        right,
+    } = expr
+    {
+        collect_and_conjuncts(left, out);
+        collect_and_conjuncts(right, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+fn extract_col_name<'a>(expr: &'a Expr, alias: &str) -> Option<&'a str> {
+    if let Expr::Path(parts) = expr {
+        if parts.len() == 1 {
+            return Some(parts[0].as_str());
+        }
+        if parts.len() == 2 && parts[0].eq_ignore_ascii_case(alias) {
+            return Some(parts[1].as_str());
+        }
+    }
+    None
+}
+
+fn extract_literal_text(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Integer(s) | Expr::Decimal(s) | Expr::String(s) => Some(s.clone()),
+        Expr::Unary { op: UnOp::Neg, expr } => match expr.as_ref() {
+            Expr::Integer(s) | Expr::Decimal(s) => Some(format!("-{s}")),
+            _ => None,
+        },
+        Expr::TypedLiteral {
+            ty: SqlType::Uuid,
+            text,
+        } => Some(text.trim().to_ascii_lowercase()),
+        _ => None,
+    }
 }
 
 fn find_table_binding(bindings: &[SourceBinding], qualifier: &str) -> Result<(usize, String), SqlError> {
