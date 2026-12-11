@@ -14,5 +14,5 @@ path = "src/main.rs"
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
-xod-core.workspace = true
+xod-core = { workspace = true, features = ["write"] }
 xod-fs.workspace = true

@@ -2,6 +2,7 @@ use crate::sql::types::SqlType;
 
 #[derive(Debug, Clone)]
 pub struct Query {
+    pub explain: bool,
     pub distinct: bool,
     pub items: Vec<SelectItem>,
     pub from: FromSource,
@@ -12,6 +13,7 @@ pub struct Query {
     pub order_by: Vec<OrderItem>,
     pub limit: Option<usize>,
     pub offset: Option<usize>,
+    pub positional_param_count: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -97,7 +99,12 @@ pub enum Expr {
         ty: SqlType,
         text: String,
     },
-    Parameter(String),
+    Parameter {
+        /// `Some("name")` for `@name`, `None` for positional `?`.
+        name: Option<String>,
+        /// 0-based index for positional `?` parameters.
+        pos_index: usize,
+    },
     /// Dotted path: `Name`, `c.Name`, `o.Customer.Name`, `l.Order.Customer.Name`.
     Path(Vec<String>),
     /// Map subscript: `Tags['segment']`.

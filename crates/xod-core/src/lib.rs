@@ -5,26 +5,32 @@ pub mod database;
 pub mod dom;
 pub mod error;
 pub mod index;
+pub mod lazy;
 pub mod schema;
 pub mod sql;
 pub mod storage;
+#[cfg(feature = "write")]
 pub mod writer;
 
 pub use archive::{pack_xodx, unpack_xodx, ZipStorage};
-pub use codec::{write_doc, Encoding};
+#[cfg(feature = "write")]
+pub use codec::write_doc;
+pub use codec::Encoding;
 pub use crypto::encrypt_file_xodenc2;
 pub use database::{
-    Database, DatabaseStats, FieldValue, MapValue, OpenOptions, Row, RowRef, Table, TableStats,
-    VerificationReport,
+    Database, DatabaseStats, FieldValue, MapValue, OpenOptions, PageMeta, Row, RowRef, Table,
+    TableStats, VerificationReport,
 };
 pub use dom::Element;
 pub use error::{Result, XodError};
 pub use index::{norm_key, read_index, write_index_v2, IndexForm, TableIndex};
+pub use lazy::LazyDatabase;
 pub use schema::{
     parse_column_types_json, parse_schema_manifest, ColumnType, DatabaseColumnTypes,
     TableColumnTypes,
 };
 pub use storage::{MemoryStorage, StorageBackend, WritableStorage};
+#[cfg(feature = "write")]
 pub use writer::{write_database, DatabaseBuilder, WriteOptions, WriteStats};
 
 #[cfg(test)]
@@ -154,5 +160,148 @@ mod tests {
                 ("b".to_string(), None),
             ]
         );
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn sql_params_explain_ranges_trim_hash_clock_and_lazy_pages() {
+        use crate::sql::datetime::SqlTimestampTz;
+        use crate::sql::types::SqlValue;
+        use crate::sql::{QueryOptions, SqlParams};
+
+        let mut builder = DatabaseBuilder::new();
+        let mut schema = BTreeMap::new();
+        schema.insert("Id".to_string(), ColumnType::Int);
+        schema.insert("Tag".to_string(), ColumnType::Text);
+        schema.insert("Hash".to_string(), ColumnType::Text);
+        builder.define_table(
+            "App.Item",
+            "Item",
+            schema,
+            vec!["Id".to_string(), "Tag".to_string()],
+        );
+        // MD5("hello") = 5d41402abc4b2a76b9719d911017c592
+        // SHA1("hello") = aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d
+        for i in 1..=50 {
+            let hash = if i == 1 {
+                "5d41402abc4b2a76b9719d911017c592"
+            } else if i == 2 {
+                "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"
+            } else {
+                "none"
+            };
+            builder.insert_row(
+                "App.Item",
+                vec![
+                    ("Id".to_string(), Some(i.to_string())),
+                    ("Tag".to_string(), Some(format!("t{:02}", i % 5))),
+                    ("Hash".to_string(), Some(hash.to_string())),
+                ],
+            );
+        }
+
+        let mut mem = MemoryStorage::new();
+        builder
+            .write_to(
+                &mut mem,
+                &WriteOptions {
+                    encoding: Encoding::Xml,
+                    page_size: 10, // 5 pages
+                    db_name: "p1".to_string(),
+                    generation: 1,
+                },
+            )
+            .unwrap();
+
+        let db = Database::open(&mem, OpenOptions::default()).unwrap();
+
+        // 1. Named & positional parameters + XQ012
+        let r = db
+            .query_with_options(
+                "SELECT Id FROM Item WHERE Id = @id",
+                QueryOptions {
+                    params: SqlParams::new().with_named("id", SqlValue::Integer(25)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r.rows.len(), 1);
+        assert_eq!(r.rows[0][0].to_json(), serde_json::json!(25));
+
+        let r2 = db
+            .query_with_options(
+                "SELECT Id FROM Item WHERE Id BETWEEN ? AND ? ORDER BY Id",
+                QueryOptions {
+                    params: SqlParams::new()
+                        .with_positional(SqlValue::Integer(10))
+                        .with_positional(SqlValue::Integer(12)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(r2.rows.len(), 3);
+
+        let err_missing = db.query("SELECT Id FROM Item WHERE Id = @missing", None).unwrap_err();
+        assert_eq!(err_missing.code, "XQ012");
+
+        let err_excess = db
+            .query_with_options(
+                "SELECT Id FROM Item WHERE Id = ?",
+                QueryOptions {
+                    params: SqlParams::new()
+                        .with_positional(SqlValue::Integer(1))
+                        .with_positional(SqlValue::Integer(2)),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err_excess.code, "XQ012");
+
+        // 2. EXPLAIN SELECT shows index plans for =, range, between, IN
+        let exp_eq = db.query("EXPLAIN SELECT Id FROM Item WHERE Id = 7", None).unwrap();
+        assert!(exp_eq.rows[0][0].to_json().as_str().unwrap().contains("index Item.Id (=)"));
+
+        let exp_in = db
+            .query("EXPLAIN SELECT Id FROM Item WHERE Id IN (1, 20, 45)", None)
+            .unwrap();
+        assert!(exp_in.rows[0][0].to_json().as_str().unwrap().contains("index Item.Id (IN) -> 3 rows"));
+
+        let exp_rng = db
+            .query("EXPLAIN SELECT Id FROM Item WHERE Id BETWEEN 11 AND 15", None)
+            .unwrap();
+        assert!(exp_rng.rows[0][0].to_json().as_str().unwrap().contains("index Item.Id (between) -> 5 rows"));
+
+        // 3. MD5 & SHA1 VERIFY_HASH
+        let mh = db
+            .query("SELECT Id FROM Item WHERE VERIFY_HASH(Hash, 'hello') ORDER BY Id", None)
+            .unwrap();
+        assert_eq!(mh.rows.len(), 2);
+
+        // 4. TRIM LEADING / TRAILING / BOTH + CURRENT_DATE / CURRENT_TIMESTAMP
+        let now = SqlTimestampTz::parse("2026-12-11T10:00:00+00:00").unwrap();
+        let tr = db
+            .query_with_options(
+                "SELECT TRIM(LEADING 'x' FROM 'xxxhi') AS a, TRIM(TRAILING '!' FROM 'hi!!!') AS b, CURRENT_DATE AS d, CURRENT_TIMESTAMP AS ts FROM Item WHERE Id = 1",
+                QueryOptions {
+                    now_utc: Some(now),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(tr.rows[0][0].to_json(), serde_json::json!("hi"));
+        assert_eq!(tr.rows[0][1].to_json(), serde_json::json!("hi"));
+        assert_eq!(tr.rows[0][2].to_json(), serde_json::json!("2026-12-11"));
+
+        // 5. LazyDatabase skips untouched pages!
+        let lazy = LazyDatabase::open(mem, OpenOptions::default()).unwrap();
+        assert_eq!(lazy.pages_loaded(), 0);
+        let found = lazy.find_by_index("Item", "Id", "25").unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].get("Id"), Some("25"));
+        assert_eq!(lazy.pages_loaded(), 1, "indexed lookup must load only 1 of 5 pages");
+
+        let range_found = lazy.range_by_index("Item", "Id", Some("21"), Some("30")).unwrap();
+        assert_eq!(range_found.len(), 10);
+        assert_eq!(lazy.pages_loaded(), 1, "same page is cached; still only 1 page loaded");
     }
 }

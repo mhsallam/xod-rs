@@ -10,6 +10,10 @@ description = "WebAssembly bindings for reading XOD databases in the browser"
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = []
+write = ["xod-core/write"]
+
 [dependencies]
 base64.workspace = true
 serde.workspace = true

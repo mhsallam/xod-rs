@@ -1,6 +1,10 @@
-use std::io::{Read, Write};
+use std::io::Read;
+#[cfg(feature = "write")]
+use std::io::Write;
 
-use crate::codec::{read_i32_le, read_leb128_str, write_i32_le, write_leb128_str};
+#[cfg(feature = "write")]
+use crate::codec::{write_i32_le, write_leb128_str};
+use crate::codec::{read_i32_le, read_leb128_str};
 use crate::dom::Element;
 use crate::error::{Result, XodError};
 
@@ -14,7 +18,7 @@ pub fn parse_binary(buf: &[u8]) -> Result<Option<Element>> {
     }
 
     let mut decompressed = Vec::new();
-    let mut reader = brotli::Decompressor::new(&buf[5..], 4096);
+    let mut reader = brotli_decompressor::Decompressor::new(&buf[5..], 4096);
     reader
         .read_to_end(&mut decompressed)
         .map_err(|e| bin_err(format!("brotli decompression failed: {e}")))?;
@@ -42,6 +46,7 @@ pub fn parse_binary(buf: &[u8]) -> Result<Option<Element>> {
 }
 
 /// Serializes an [`Element`] tree to XOD Binary (`XODB\x02` + Brotli, PLAN-046 section 4.4).
+#[cfg(feature = "write")]
 pub fn write_binary(root: &Element) -> Result<Vec<u8>> {
     let mut raw = Vec::with_capacity(256);
     raw.push(1u8); // has_root = 1
@@ -60,6 +65,7 @@ pub fn write_binary(root: &Element) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(feature = "write")]
 fn write_element(el: &Element, out: &mut Vec<u8>) {
     write_leb128_str(out, &el.name);
     write_i32_le(out, el.attrs.len() as i32);

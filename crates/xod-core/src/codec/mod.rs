@@ -66,6 +66,7 @@ pub fn parse_doc(buf: &[u8]) -> Result<(Encoding, Option<Element>)> {
 }
 
 /// Encodes a root [`Element`] into bytes using the given [`Encoding`].
+#[cfg(feature = "write")]
 pub fn write_doc(root: &Element, encoding: Encoding) -> Result<Vec<u8>> {
     match encoding {
         Encoding::Xml => Ok(xml::write_xml(root).into_bytes()),

@@ -4,7 +4,7 @@ use crate::codec::{write_doc, Encoding};
 use crate::database::{Database, FieldValue, Row};
 use crate::dom::Element;
 use crate::error::Result;
-use crate::index::{norm_key, write_index_v2};
+use crate::index::{norm_key, ordinal_cmp, write_index_v2};
 use crate::schema::{ColumnType, DatabaseColumnTypes, TableColumnTypes};
 use crate::storage::WritableStorage;
 
@@ -406,10 +406,10 @@ impl DatabaseBuilder {
                 let mut page_ref = Element::new("Page");
                 page_ref.set_attr("file", page_file.clone());
                 page_ref.set_attr("count", (end - start).to_string());
-                pages_el.children.push(page_ref);
 
                 let mut page_doc = Element::new("TablePage");
                 let mut rows_el = Element::new("Rows");
+                let mut page_ranges: BTreeMap<String, (String, String)> = BTreeMap::new();
                 for (offset, row_fields) in table.rows[start..end].iter().enumerate() {
                     let row_code = format!("r{}", offset + 1);
                     let full_code = format!("{page_code}.{row_code}");
@@ -428,6 +428,17 @@ impl DatabaseBuilder {
                         if let Some(bucket) = idx_props.get_mut(k) {
                             if let Some(ct) = table.schema.get(k) {
                                 if let Some(nk) = norm_key(ct, v.as_deref(), 2)? {
+                                    page_ranges
+                                        .entry(k.clone())
+                                        .and_modify(|(lo, hi)| {
+                                            if ordinal_cmp(&nk, lo) == std::cmp::Ordering::Less {
+                                                *lo = nk.clone();
+                                            }
+                                            if ordinal_cmp(&nk, hi) == std::cmp::Ordering::Greater {
+                                                *hi = nk.clone();
+                                            }
+                                        })
+                                        .or_insert_with(|| (nk.clone(), nk.clone()));
                                     bucket.entry(nk).or_default().insert(full_code.clone());
                                 }
                             }
@@ -436,6 +447,14 @@ impl DatabaseBuilder {
                     row_el.children.push(ent);
                     rows_el.children.push(row_el);
                 }
+                for (prop, (lo, hi)) in page_ranges {
+                    let mut r_el = Element::new("Range");
+                    r_el.set_attr("prop", prop);
+                    r_el.set_attr("min", lo);
+                    r_el.set_attr("max", hi);
+                    page_ref.children.push(r_el);
+                }
+                pages_el.children.push(page_ref);
                 page_doc.children.push(rows_el);
 
                 let page_bytes = write_doc(&page_doc, options.encoding)?;

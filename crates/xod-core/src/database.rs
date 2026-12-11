@@ -111,11 +111,21 @@ pub struct Row {
     raw_fields: HashMap<String, Option<String>>,
 }
 
+/// Metadata for one `.xpag` page as recorded in a table's `.xtab` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageMeta {
+    pub file: String,
+    pub count: Option<usize>,
+    /// Optional per-property `(min_key, max_key)` bounds recorded by XOD 2.1+ for page skipping.
+    pub ranges: BTreeMap<String, (String, String)>,
+}
+
 /// One decoded table.
 #[derive(Debug, Clone)]
 pub struct Table {
     pub name: String,
     pub pages: usize,
+    pub page_metas: Vec<PageMeta>,
     pub rows: Vec<Row>,
     pub manifest: Option<TableColumnTypes>,
     code_to_index: HashMap<String, usize>,
@@ -193,6 +203,7 @@ impl Database {
         }
         struct RawTable {
             pages: usize,
+            page_metas: Vec<PageMeta>,
             manifest: Option<TableColumnTypes>,
             rows: Vec<RawRow>,
         }
@@ -215,11 +226,13 @@ impl Database {
             })?;
 
             let mut rows = Vec::new();
+            let mut page_metas = Vec::with_capacity(pages_elm.children.len());
             let page_count = pages_elm.children.len();
             for page in &pages_elm.children {
                 let page_file = page.attr("file").ok_or_else(|| {
                     XodError::InvalidDatabase(format!("table {tf} has <Page> without file attr"))
                 })?;
+                page_metas.push(parse_page_meta(page));
                 let page_code = page_file.strip_suffix(".xpag").unwrap_or(page_file);
                 let p_raw = storage.read_file(page_file)?;
                 let p_plain = unwrapper.unwrap(&p_raw)?;
@@ -253,6 +266,7 @@ impl Database {
                 table_name,
                 RawTable {
                     pages: page_count,
+                    page_metas,
                     manifest,
                     rows,
                 },
@@ -306,6 +320,7 @@ impl Database {
                 Table {
                     name: table_name,
                     pages: rt.pages,
+                    page_metas: rt.page_metas,
                     rows: decoded_rows,
                     manifest: rt.manifest,
                     code_to_index,
@@ -334,13 +349,23 @@ impl Database {
         })
     }
 
-    /// Executes a XOD SQL `SELECT` query against this database (PLAN-045).
+    /// Executes a XOD SQL `SELECT` (or `EXPLAIN SELECT`) query against this database (PLAN-045).
     pub fn query(
         &self,
         sql: &str,
         schema: Option<&crate::sql::types::DatabaseSqlSchema>,
     ) -> std::result::Result<crate::sql::SqlResult, crate::sql::SqlError> {
         crate::sql::execute_sql(self, sql, schema)
+    }
+
+    /// Executes a XOD SQL query with explicit [`QueryOptions`](crate::sql::QueryOptions)
+    /// (bound parameters, schema override, clock).
+    pub fn query_with_options(
+        &self,
+        sql: &str,
+        options: crate::sql::QueryOptions<'_>,
+    ) -> std::result::Result<crate::sql::SqlResult, crate::sql::SqlError> {
+        crate::sql::execute_sql_with_options(self, sql, options)
     }
 
     /// Returns high-level statistics for this database.
@@ -497,6 +522,26 @@ impl Database {
                     .and_then(|t| t.manifest.as_ref())
                     .and_then(|m| m.get(col_name))
             })
+    }
+}
+
+pub(crate) fn parse_page_meta(page: &Element) -> PageMeta {
+    let file = page.attr("file").unwrap_or("").to_string();
+    let count = page.attr("count").and_then(|s| s.parse::<usize>().ok());
+    let mut ranges = BTreeMap::new();
+    for r in page.children_named("Range") {
+        if let (Some(prop), Some(min), Some(max)) = (
+            r.attr("prop").or_else(|| r.attr("name")),
+            r.attr("min"),
+            r.attr("max"),
+        ) {
+            ranges.insert(prop.to_string(), (min.to_string(), max.to_string()));
+        }
+    }
+    PageMeta {
+        file,
+        count,
+        ranges,
     }
 }
 

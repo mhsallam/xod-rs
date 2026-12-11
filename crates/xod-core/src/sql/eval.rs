@@ -6,7 +6,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 
 use crate::database::{Database, FieldValue, Row};
-use crate::index::norm_key;
+use crate::index::{norm_key, ordinal_cmp};
 use crate::schema::ColumnType;
 use crate::sql::ast::*;
 use crate::sql::datetime::{SqlDate, SqlInterval, SqlTime, SqlTimestamp, SqlTimestampTz};
@@ -15,7 +15,7 @@ use crate::sql::types::{
     compare_values, group_key, types_comparable, DatabaseSqlSchema, SqlColumnSchema, SqlType,
     SqlValue, TableSqlSchema,
 };
-use crate::sql::{SqlColumn, SqlError, SqlResult, SqlWarning};
+use crate::sql::{default_now_utc, QueryOptions, SqlColumn, SqlError, SqlParams, SqlResult, SqlWarning};
 
 /// A single bound source in a query's FROM / JOIN list.
 #[derive(Debug, Clone)]
@@ -62,12 +62,14 @@ struct ScopeRow {
 struct EvalContext<'a> {
     db: &'a Database,
     schema: DatabaseSqlSchema,
+    params: SqlParams,
+    now_utc: SqlTimestampTz,
     warnings: RefCell<Vec<SqlWarning>>,
     warned_locked: RefCell<HashSet<String>>,
 }
 
 impl<'a> EvalContext<'a> {
-    fn new(db: &'a Database, override_schema: Option<&DatabaseSqlSchema>) -> Self {
+    fn new(db: &'a Database, options: QueryOptions<'_>) -> Self {
         let mut schema = DatabaseSqlSchema::new();
         // Seed from embedded <Schema> manifests first
         for (table_name, table) in &db.tables {
@@ -86,7 +88,7 @@ impl<'a> EvalContext<'a> {
             }
         }
         // Apply explicit overrides if provided
-        if let Some(ov) = override_schema {
+        if let Some(ov) = options.schema {
             for (t, ts) in ov {
                 schema.insert(t.clone(), ts.clone());
             }
@@ -94,8 +96,30 @@ impl<'a> EvalContext<'a> {
         Self {
             db,
             schema,
+            params: options.params,
+            now_utc: options.now_utc.unwrap_or_else(default_now_utc),
             warnings: RefCell::new(Vec::new()),
             warned_locked: RefCell::new(HashSet::new()),
+        }
+    }
+
+    fn resolve_param(&self, name: &Option<String>, pos_index: usize) -> Result<SqlValue, SqlError> {
+        match name {
+            Some(n) => self
+                .params
+                .named
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(n))
+                .map(|(_, v)| v.clone())
+                .ok_or_else(|| SqlError::param_err(format!("unbound parameter '@{n}'"))),
+            None => self
+                .params
+                .positional
+                .get(pos_index)
+                .cloned()
+                .ok_or_else(|| {
+                    SqlError::param_err(format!("missing positional parameter #{}", pos_index + 1))
+                }),
         }
     }
 
@@ -263,15 +287,92 @@ fn column_type_to_sql(ct: &ColumnType) -> (SqlType, bool) {
     }
 }
 
-pub fn execute_query(
+pub fn execute_query_with_options(
     db: &Database,
     query: &Query,
-    schema: Option<&DatabaseSqlSchema>,
+    options: QueryOptions<'_>,
 ) -> Result<SqlResult, SqlError> {
-    let ctx = EvalContext::new(db, schema);
+    let ctx = EvalContext::new(db, options);
+    if query.explain {
+        return eval_explain(&ctx, query);
+    }
     let mut res = eval_query(&ctx, query, None)?;
     res.warnings = ctx.warnings.into_inner();
     Ok(res)
+}
+
+fn eval_explain(ctx: &EvalContext<'_>, query: &Query) -> Result<SqlResult, SqlError> {
+    let mut lines: Vec<Vec<SqlValue>> = Vec::new();
+    match &query.from {
+        FromSource::Table { name, alias } => {
+            let table_name = ctx.resolve_table(name)?;
+            let bind_alias = alias
+                .clone()
+                .unwrap_or_else(|| table_name.rsplit('.').next().unwrap_or(&table_name).to_string());
+            let total = ctx.db.tables[&table_name].rows.len();
+            let short = table_name.rsplit('.').next().unwrap_or(&table_name);
+            let plan = if query.joins.is_empty() {
+                query
+                    .where_clause
+                    .as_ref()
+                    .and_then(|w| try_index_lookup(ctx, &table_name, &bind_alias, w))
+            } else {
+                None
+            };
+            let line = match plan {
+                Some(p) => format!(
+                    "index {short}.{} ({}) -> {} rows",
+                    p.prop,
+                    p.op_desc,
+                    p.indices.len()
+                ),
+                None => format!("scan {short} ({total} rows)"),
+            };
+            lines.push(vec![SqlValue::Text(line)]);
+        }
+        FromSource::Subquery { alias, .. } => {
+            lines.push(vec![SqlValue::Text(format!("subquery {alias}"))]);
+        }
+        FromSource::Collection {
+            qualifier,
+            collection,
+            ..
+        } => {
+            lines.push(vec![SqlValue::Text(format!(
+                "collection {qualifier}.{collection}"
+            ))]);
+        }
+    }
+    for j in &query.joins {
+        let kind = match j.kind {
+            JoinKind::Inner => "inner join",
+            JoinKind::Left => "left join",
+            JoinKind::Cross => "cross join",
+        };
+        let desc = match &j.source {
+            FromSource::Table { name, .. } => {
+                let tn = ctx.resolve_table(name)?;
+                let total = ctx.db.tables[&tn].rows.len();
+                let short = tn.rsplit('.').next().unwrap_or(&tn);
+                format!("{kind} scan {short} ({total} rows)")
+            }
+            FromSource::Collection {
+                qualifier,
+                collection,
+                ..
+            } => format!("{kind} collection {qualifier}.{collection}"),
+            FromSource::Subquery { alias, .. } => format!("{kind} subquery {alias}"),
+        };
+        lines.push(vec![SqlValue::Text(desc)]);
+    }
+    Ok(SqlResult {
+        columns: vec![SqlColumn {
+            name: "plan".to_string(),
+            sql_type: SqlType::Text,
+        }],
+        rows: lines,
+        warnings: Vec::new(),
+    })
 }
 
 struct OuterScope<'a> {
@@ -296,13 +397,14 @@ fn eval_query(
                 .unwrap_or_else(|| table_name.rsplit('.').next().unwrap_or(&table_name).to_string());
             let table = &ctx.db.tables[&table_name];
 
-            // Index fast-path (PLAN-045 §10): for a single-table query with an equality conjunct
-            // on an indexed column whose manifest type is known, narrow candidate rows via .xidx.
+            // Index fast-path (PLAN-045 §10): for a single-table query with an indexed predicate
+            // (=, <, <=, >, >=, BETWEEN, IN), narrow candidate rows via .xidx.
             let candidate_indices = if query.joins.is_empty() {
                 query
                     .where_clause
                     .as_ref()
                     .and_then(|w| try_index_lookup(ctx, &table_name, &bind_alias, w))
+                    .map(|p| p.indices)
             } else {
                 None
             };
@@ -718,12 +820,18 @@ fn eval_query(
     })
 }
 
+struct IndexPlan {
+    prop: String,
+    op_desc: &'static str,
+    indices: Vec<usize>,
+}
+
 fn try_index_lookup(
     ctx: &EvalContext<'_>,
     table_name: &str,
     alias: &str,
     expr: &Expr,
-) -> Option<Vec<usize>> {
+) -> Option<IndexPlan> {
     let idx = ctx.db.indexes.get(table_name)?;
     let table = ctx.db.tables.get(table_name)?;
     let manifest = table.manifest.as_ref()?;
@@ -731,56 +839,226 @@ fn try_index_lookup(
     let mut conjuncts = Vec::new();
     collect_and_conjuncts(expr, &mut conjuncts);
 
-    let mut best: Option<Vec<usize>> = None;
-    for c in conjuncts {
-        let Expr::Binary {
-            op: BinOp::Eq,
-            left,
-            right,
-        } = c
-        else {
-            continue;
-        };
-        let (col_name, lit_text) = match (extract_col_name(left, alias), extract_literal_text(right)) {
-            (Some(c), Some(l)) => (c, l),
-            _ => match (extract_col_name(right, alias), extract_literal_text(left)) {
-                (Some(c), Some(l)) => (c, l),
-                _ => continue,
-            },
-        };
-
-        // Find matching indexed property (case-insensitive)
-        let Some((prop_name, bucket)) = idx
-            .properties
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(col_name))
-        else {
-            continue;
-        };
-        let Some(col_type) = manifest.get(prop_name) else {
-            continue;
-        };
-        let Ok(Some(key)) = norm_key(col_type, Some(&lit_text), idx.version) else {
-            continue;
-        };
-
-        let mut matched: Vec<usize> = match bucket.get(&key) {
-            Some(codes) => codes
-                .iter()
-                .filter_map(|code| table.row_index_by_code(code))
-                .collect(),
-            None => Vec::new(),
-        };
-        matched.sort_unstable();
-        let is_smaller = match &best {
+    let mut best: Option<IndexPlan> = None;
+    let consider = |best: &mut Option<IndexPlan>, cand: IndexPlan| {
+        let take = match best {
             None => true,
-            Some(b) => matched.len() < b.len(),
+            Some(b) => cand.indices.len() < b.indices.len(),
         };
-        if is_smaller {
-            best = Some(matched);
+        if take {
+            *best = Some(cand);
+        }
+    };
+
+    for c in conjuncts {
+        match c {
+            Expr::Binary { op, left, right }
+                if matches!(
+                    op,
+                    BinOp::Eq | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+                ) =>
+            {
+                let (col_name, eff_op, lit_text) = match (
+                    extract_col_name(left, alias),
+                    extract_literal_or_param_text(ctx, right),
+                ) {
+                    (Some(col), Some(lit)) => (col, *op, lit),
+                    _ => match (
+                        extract_col_name(right, alias),
+                        extract_literal_or_param_text(ctx, left),
+                    ) {
+                        (Some(col), Some(lit)) => (col, flip_cmp_op(*op), lit),
+                        _ => continue,
+                    },
+                };
+
+                let Some((prop_name, bucket)) = idx
+                    .properties
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(col_name))
+                else {
+                    continue;
+                };
+                let Some(col_type) = manifest.get(prop_name) else {
+                    continue;
+                };
+                // Enum range ordering uses name order in SQL v1, whereas v2 index keys order by numeric value.
+                if eff_op != BinOp::Eq && matches!(col_type, ColumnType::Enum(_)) {
+                    continue;
+                }
+                let Ok(Some(key)) = norm_key(col_type, Some(&lit_text), idx.version) else {
+                    continue;
+                };
+
+                let mut matched: Vec<usize> = Vec::new();
+                if eff_op == BinOp::Eq {
+                    if let Some(codes) = bucket.get(&key) {
+                        for code in codes {
+                            if let Some(i) = table.row_index_by_code(code) {
+                                matched.push(i);
+                            }
+                        }
+                    }
+                    matched.sort_unstable();
+                    consider(
+                        &mut best,
+                        IndexPlan {
+                            prop: prop_name.clone(),
+                            op_desc: "=",
+                            indices: matched,
+                        },
+                    );
+                } else {
+                    for (k, codes) in bucket {
+                        let ord = ordinal_cmp(k, &key);
+                        let ok = match eff_op {
+                            BinOp::Lt => ord == Ordering::Less,
+                            BinOp::Le => ord != Ordering::Greater,
+                            BinOp::Gt => ord == Ordering::Greater,
+                            BinOp::Ge => ord != Ordering::Less,
+                            _ => false,
+                        };
+                        if ok {
+                            for code in codes {
+                                if let Some(i) = table.row_index_by_code(code) {
+                                    matched.push(i);
+                                }
+                            }
+                        }
+                    }
+                    matched.sort_unstable();
+                    matched.dedup();
+                    consider(
+                        &mut best,
+                        IndexPlan {
+                            prop: prop_name.clone(),
+                            op_desc: "range",
+                            indices: matched,
+                        },
+                    );
+                }
+            }
+            Expr::Between {
+                expr: target,
+                low,
+                high,
+                negated: false,
+            } => {
+                let Some(col_name) = extract_col_name(target, alias) else {
+                    continue;
+                };
+                let (Some(lo_txt), Some(hi_txt)) = (
+                    extract_literal_or_param_text(ctx, low),
+                    extract_literal_or_param_text(ctx, high),
+                ) else {
+                    continue;
+                };
+                let Some((prop_name, bucket)) = idx
+                    .properties
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(col_name))
+                else {
+                    continue;
+                };
+                let Some(col_type) = manifest.get(prop_name) else {
+                    continue;
+                };
+                if matches!(col_type, ColumnType::Enum(_)) {
+                    continue;
+                }
+                let (Ok(Some(lo_k)), Ok(Some(hi_k))) = (
+                    norm_key(col_type, Some(&lo_txt), idx.version),
+                    norm_key(col_type, Some(&hi_txt), idx.version),
+                ) else {
+                    continue;
+                };
+                let mut matched = Vec::new();
+                for (k, codes) in bucket {
+                    if ordinal_cmp(k, &lo_k) != Ordering::Less
+                        && ordinal_cmp(k, &hi_k) != Ordering::Greater
+                    {
+                        for code in codes {
+                            if let Some(i) = table.row_index_by_code(code) {
+                                matched.push(i);
+                            }
+                        }
+                    }
+                }
+                matched.sort_unstable();
+                matched.dedup();
+                consider(
+                    &mut best,
+                    IndexPlan {
+                        prop: prop_name.clone(),
+                        op_desc: "between",
+                        indices: matched,
+                    },
+                );
+            }
+            Expr::InList {
+                expr: target,
+                list,
+                negated: false,
+            } => {
+                let Some(col_name) = extract_col_name(target, alias) else {
+                    continue;
+                };
+                let Some((prop_name, bucket)) = idx
+                    .properties
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case(col_name))
+                else {
+                    continue;
+                };
+                let Some(col_type) = manifest.get(prop_name) else {
+                    continue;
+                };
+                let mut matched = Vec::new();
+                let mut all_const = true;
+                for item in list {
+                    let Some(lit) = extract_literal_or_param_text(ctx, item) else {
+                        all_const = false;
+                        break;
+                    };
+                    let Ok(Some(k)) = norm_key(col_type, Some(&lit), idx.version) else {
+                        all_const = false;
+                        break;
+                    };
+                    if let Some(codes) = bucket.get(&k) {
+                        for code in codes {
+                            if let Some(i) = table.row_index_by_code(code) {
+                                matched.push(i);
+                            }
+                        }
+                    }
+                }
+                if all_const {
+                    matched.sort_unstable();
+                    matched.dedup();
+                    consider(
+                        &mut best,
+                        IndexPlan {
+                            prop: prop_name.clone(),
+                            op_desc: "IN",
+                            indices: matched,
+                        },
+                    );
+                }
+            }
+            _ => {}
         }
     }
     best
+}
+
+fn flip_cmp_op(op: BinOp) -> BinOp {
+    match op {
+        BinOp::Lt => BinOp::Gt,
+        BinOp::Le => BinOp::Ge,
+        BinOp::Gt => BinOp::Lt,
+        BinOp::Ge => BinOp::Le,
+        other => other,
+    }
 }
 
 fn collect_and_conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
@@ -809,7 +1087,7 @@ fn extract_col_name<'a>(expr: &'a Expr, alias: &str) -> Option<&'a str> {
     None
 }
 
-fn extract_literal_text(expr: &Expr) -> Option<String> {
+fn extract_literal_or_param_text(ctx: &EvalContext<'_>, expr: &Expr) -> Option<String> {
     match expr {
         Expr::Integer(s) | Expr::Decimal(s) | Expr::String(s) => Some(s.clone()),
         Expr::Unary { op: UnOp::Neg, expr } => match expr.as_ref() {
@@ -820,6 +1098,16 @@ fn extract_literal_text(expr: &Expr) -> Option<String> {
             ty: SqlType::Uuid,
             text,
         } => Some(text.trim().to_ascii_lowercase()),
+        Expr::Parameter { name, pos_index } => {
+            let v = ctx.resolve_param(name, *pos_index).ok()?;
+            match v {
+                SqlValue::Integer(i) => Some(i.to_string()),
+                SqlValue::Decimal(d) => Some(d.to_string()),
+                SqlValue::Text(s) => Some(s),
+                SqlValue::Uuid(u) => Some(u),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -1049,7 +1337,11 @@ fn infer_expr_meta(
         Expr::Double(_) => Ok(("?column?".to_string(), SqlType::Double)),
         Expr::String(_) => Ok(("?column?".to_string(), SqlType::Text)),
         Expr::TypedLiteral { ty, .. } => Ok(("?column?".to_string(), *ty)),
-        Expr::Parameter(p) => Ok((p.clone(), SqlType::Null)),
+        Expr::Parameter { name, pos_index } => {
+            let v = ctx.resolve_param(name, *pos_index)?;
+            let label = name.clone().unwrap_or_else(|| format!("${}", pos_index + 1));
+            Ok((label, v.sql_type()))
+        }
         Expr::Path(parts) => infer_path_meta(ctx, parts, bindings, outer),
         Expr::Subscript { target, key } => {
             let (_, tt) = infer_expr_meta(ctx, target, bindings, outer)?;
@@ -1454,10 +1746,7 @@ fn eval_expr(
             SqlType::Uuid => Ok(SqlValue::Uuid(text.trim().to_ascii_lowercase())),
             _ => Err(SqlError::type_err("unsupported typed literal")),
         },
-        Expr::Parameter(p) => Err(SqlError::new(
-            "XQ012",
-            format!("unbound parameter '{p}'"),
-        )),
+        Expr::Parameter { name, pos_index } => ctx.resolve_param(name, *pos_index),
         Expr::Path(parts) => eval_path(ctx, parts, bindings, row, outer),
         Expr::Subscript { target, key } => {
             let tv = eval_expr(ctx, target, bindings, row, outer, group)?;
@@ -1767,7 +2056,7 @@ fn eval_expr(
             for a in args {
                 evaled.push(eval_expr(ctx, a, bindings, row, outer, group)?);
             }
-            eval_scalar_function(name, evaled)
+            eval_scalar_function(name, evaled, ctx.now_utc)
         }
         Expr::Subquery(sub) => {
             let sub_outer = OuterScope { bindings, row };

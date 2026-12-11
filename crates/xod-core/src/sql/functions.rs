@@ -1,5 +1,8 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use md5::Md5;
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::{Decimal, RoundingStrategy};
+use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 
 use crate::sql::datetime::{
@@ -217,8 +220,14 @@ pub fn eval_cast(val: SqlValue, target: SqlType) -> Result<SqlValue, SqlError> {
     }
 }
 
-pub fn eval_scalar_function(name: &str, args: Vec<SqlValue>) -> Result<SqlValue, SqlError> {
+pub fn eval_scalar_function(
+    name: &str,
+    args: Vec<SqlValue>,
+    now_utc: SqlTimestampTz,
+) -> Result<SqlValue, SqlError> {
     match name {
+        "CURRENT_DATE" => Ok(SqlValue::Date(now_utc.local_timestamp().date())),
+        "CURRENT_TIMESTAMP" => Ok(SqlValue::Timestamptz(now_utc)),
         "COALESCE" => {
             for a in args {
                 if !a.is_null() {
@@ -262,18 +271,31 @@ pub fn eval_scalar_function(name: &str, args: Vec<SqlValue>) -> Result<SqlValue,
             Ok(SqlValue::Integer(s.chars().count() as i64))
         }
         "TRIM" => {
-            let Some(s) = expect_opt_text(&args, 0, name)? else {
+            // Parser always puts side ("both" | "leading" | "trailing") first: TRIM(side, s [, chars]).
+            let Some(side) = expect_opt_text(&args, 0, name)? else {
                 return Ok(SqlValue::Null);
             };
-            if args.len() == 2 {
-                let Some(chars) = expect_opt_text(&args, 1, name)? else {
+            let Some(s) = expect_opt_text(&args, 1, name)? else {
+                return Ok(SqlValue::Null);
+            };
+            let trimmed = if args.len() >= 3 {
+                let Some(chars) = expect_opt_text(&args, 2, name)? else {
                     return Ok(SqlValue::Null);
                 };
                 let set: Vec<char> = chars.chars().collect();
-                Ok(SqlValue::Text(s.trim_matches(set.as_slice()).to_string()))
+                match side {
+                    "leading" => s.trim_start_matches(set.as_slice()),
+                    "trailing" => s.trim_end_matches(set.as_slice()),
+                    _ => s.trim_matches(set.as_slice()),
+                }
             } else {
-                Ok(SqlValue::Text(s.trim().to_string()))
-            }
+                match side {
+                    "leading" => s.trim_start(),
+                    "trailing" => s.trim_end(),
+                    _ => s.trim(),
+                }
+            };
+            Ok(SqlValue::Text(trimmed.to_string()))
         }
         "SUBSTRING" => {
             if args.len() < 2 || args.len() > 3 {
@@ -560,8 +582,13 @@ fn verify_hash_hex(stored: &str, plain: &str) -> bool {
         s
     };
     match stored.len() {
+        32 => hex(&Md5::digest(plain.as_bytes())).eq_ignore_ascii_case(stored),
+        40 => hex(&Sha1::digest(plain.as_bytes())).eq_ignore_ascii_case(stored),
         64 => hex(&Sha256::digest(plain.as_bytes())).eq_ignore_ascii_case(stored),
         128 => hex(&Sha512::digest(plain.as_bytes())).eq_ignore_ascii_case(stored),
+        // Legacy XOD 1.x base64 MD5 (24 chars) or SHA1 (28 chars) digests
+        24 => BASE64.encode(Md5::digest(plain.as_bytes())) == stored,
+        28 => BASE64.encode(Sha1::digest(plain.as_bytes())) == stored,
         _ => false,
     }
 }

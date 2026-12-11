@@ -14,7 +14,7 @@ fn usage() {
     eprintln!("  xod-rs stats   <dir|file.xodx> [--password <pw>] [--app-key <key>]");
     eprintln!("  xod-rs verify  <dir|file.xodx> [--password <pw>] [--app-key <key>]");
     eprintln!("  xod-rs dump    <dir|file.xodx> [--password <pw>] [--app-key <key>]");
-    eprintln!("  xod-rs query   <dir|file.xodx> <sql> [--password <pw>] [--app-key <key>]");
+    eprintln!("  xod-rs query   <dir|file.xodx> <sql> [--param k=v ...] [--pos v ...] [--password <pw>] [--app-key <key>]");
     eprintln!("  xod-rs convert <src> <dst-dir> --format xml|json|binary [--password <pw>] [--app-key <key>]");
     eprintln!("  xod-rs pack    <dir> <out.xodx>");
     eprintln!("  xod-rs unpack  <in.xodx> <out-dir>");
@@ -94,6 +94,7 @@ fn main() -> ExitCode {
     let mut format = Encoding::Xml;
     let mut password: Option<String> = None;
     let mut app_key: Option<String> = None;
+    let mut sql_params = xod_core::sql::SqlParams::new();
 
     let mut i = 2;
     if cmd == "query" {
@@ -131,6 +132,26 @@ fn main() -> ExitCode {
                     return ExitCode::from(2);
                 }
                 app_key = Some(args[i].clone());
+            }
+            "--param" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --param requires key=value");
+                    return ExitCode::from(2);
+                }
+                let Some((k, v)) = args[i].split_once('=') else {
+                    eprintln!("error: --param expects key=value");
+                    return ExitCode::from(2);
+                };
+                sql_params.named.insert(k.to_string(), parse_cli_param(v));
+            }
+            "--pos" => {
+                i += 1;
+                if i >= args.len() {
+                    eprintln!("error: --pos requires a value");
+                    return ExitCode::from(2);
+                }
+                sql_params.positional.push(parse_cli_param(&args[i]));
             }
             "--format" => {
                 i += 1;
@@ -194,7 +215,11 @@ fn main() -> ExitCode {
         }
         "query" => {
             let sql = sql_arg.as_deref().unwrap();
-            match db.query(sql, None) {
+            let opts = xod_core::sql::QueryOptions {
+                params: sql_params,
+                ..Default::default()
+            };
+            match db.query_with_options(sql, opts) {
                 Ok(res) => {
                     println!("{}", serde_json::to_string_pretty(&res.to_json()).unwrap());
                     ExitCode::SUCCESS
@@ -227,5 +252,21 @@ fn main() -> ExitCode {
             usage();
             ExitCode::from(2)
         }
+    }
+}
+
+fn parse_cli_param(s: &str) -> xod_core::sql::types::SqlValue {
+    if s.eq_ignore_ascii_case("null") {
+        xod_core::sql::types::SqlValue::Null
+    } else if s.eq_ignore_ascii_case("true") {
+        xod_core::sql::types::SqlValue::Bool(true)
+    } else if s.eq_ignore_ascii_case("false") {
+        xod_core::sql::types::SqlValue::Bool(false)
+    } else if let Ok(i) = s.parse::<i64>() {
+        xod_core::sql::types::SqlValue::Integer(i)
+    } else if let Ok(d) = s.parse::<f64>() {
+        xod_core::sql::types::SqlValue::Double(d)
+    } else {
+        xod_core::sql::types::SqlValue::Text(s.to_string())
     }
 }

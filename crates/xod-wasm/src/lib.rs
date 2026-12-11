@@ -66,11 +66,31 @@ impl WasmDatabase {
         Ok(WasmDatabase { db })
     }
 
-    /// Executes a XOD SQL SELECT query and returns `{ columns, rows, warnings }` as JSON.
+    /// Executes a XOD SQL SELECT (or EXPLAIN SELECT) query and returns `{ columns, rows, warnings }` as JSON.
     pub fn query_json(&self, sql: &str) -> Result<String, JsValue> {
         let res = self
             .db
             .query(sql, None)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        serde_json::to_string(&res.to_json()).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Executes a parameterized XOD SQL query with parameters given as a JSON object (`{"id": 5}`)
+    /// or array (`[5, "kitchen"]`).
+    pub fn query_with_params_json(&self, sql: &str, params_json: &str) -> Result<String, JsValue> {
+        let val: serde_json::Value = serde_json::from_str(params_json)
+            .map_err(|e| JsValue::from_str(&format!("invalid params JSON: {e}")))?;
+        let params = xod_core::sql::SqlParams::from_json(&val)
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let res = self
+            .db
+            .query_with_options(
+                sql,
+                xod_core::sql::QueryOptions {
+                    params,
+                    ..Default::default()
+                },
+            )
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         serde_json::to_string(&res.to_json()).map_err(|e| JsValue::from_str(&e.to_string()))
     }

@@ -8,7 +8,7 @@ rust-version.workspace = true
 description = "Local filesystem StorageBackend for xod-core"
 
 [dependencies]
-xod-core.workspace = true
+xod-core = { workspace = true, features = ["write"] }
 
 [dev-dependencies]
 serde_json.workspace = true

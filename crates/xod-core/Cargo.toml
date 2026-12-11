@@ -5,17 +5,26 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-description = "Storage-abstracted, WASM-ready core reader for the XOD embedded database format"
+description = "Storage-abstracted, WASM-ready core engine for the XOD embedded database format"
+
+[features]
+default = ["write"]
+# Enables full write path, incremental CRUD, transactions, WAL recovery, and Brotli compression.
+# Disabled by default in xod-wasm to keep the browser WASM bundle lean.
+write = ["dep:brotli"]
 
 [dependencies]
 aes-gcm.workspace = true
 base64.workspace = true
-brotli.workspace = true
+brotli = { workspace = true, optional = true }
+brotli-decompressor.workspace = true
 hmac.workspace = true
+md-5.workspace = true
 pbkdf2.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 zip.workspace = true

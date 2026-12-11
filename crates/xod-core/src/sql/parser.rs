@@ -5,8 +5,20 @@ use crate::sql::SqlError;
 
 pub fn parse_query(sql: &str) -> Result<Query, SqlError> {
     let tokens = tokenize(sql)?;
-    let mut p = Parser { tokens, pos: 0 };
-    let q = p.parse_select()?;
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        pos_params: 0,
+    };
+    let explain = if p.peek().is_word("EXPLAIN") {
+        p.advance();
+        true
+    } else {
+        false
+    };
+    let mut q = p.parse_select()?;
+    q.explain = explain;
+    q.positional_param_count = p.pos_params;
     if p.peek().is_sym(";") {
         p.advance();
     }
@@ -24,6 +36,7 @@ pub fn parse_query(sql: &str) -> Result<Query, SqlError> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    pos_params: usize,
 }
 
 impl Parser {
@@ -260,6 +273,7 @@ impl Parser {
         };
 
         Ok(Query {
+            explain: false,
             distinct,
             items,
             from,
@@ -270,6 +284,7 @@ impl Parser {
             order_by,
             limit,
             offset,
+            positional_param_count: 0,
         })
     }
 
@@ -647,7 +662,19 @@ impl Parser {
             }
             TokenKind::Parameter => {
                 self.advance();
-                Ok(Expr::Parameter(t.text))
+                if t.text.is_empty() {
+                    let idx = self.pos_params;
+                    self.pos_params += 1;
+                    Ok(Expr::Parameter {
+                        name: None,
+                        pos_index: idx,
+                    })
+                } else {
+                    Ok(Expr::Parameter {
+                        name: Some(t.text),
+                        pos_index: 0,
+                    })
+                }
             }
             TokenKind::QuotedName => {
                 self.advance();
@@ -702,6 +729,7 @@ impl Parser {
                     "CAST" => self.parse_cast(),
                     "EXTRACT" => self.parse_extract(),
                     "POSITION" => self.parse_position(),
+                    "TRIM" if self.peek_next().is_some_and(|n| n.is_sym("(")) => self.parse_trim(),
                     "DATE" | "TIME" | "TIMESTAMP" | "TIMESTAMPTZ" | "INTERVAL" | "UUID"
                         if self
                             .peek_next()
@@ -812,6 +840,67 @@ impl Parser {
             distinct: false,
             star: false,
             args: vec![needle, haystack],
+        })
+    }
+
+    fn parse_trim(&mut self) -> Result<Expr, SqlError> {
+        self.expect_word("TRIM")?;
+        self.expect_sym("(")?;
+        let mut side = "both".to_string();
+        let has_side = if self.peek().is_word("LEADING") {
+            self.advance();
+            side = "leading".to_string();
+            true
+        } else if self.peek().is_word("TRAILING") {
+            self.advance();
+            side = "trailing".to_string();
+            true
+        } else if self.peek().is_word("BOTH") {
+            self.advance();
+            side = "both".to_string();
+            true
+        } else {
+            false
+        };
+
+        if self.peek().is_word("FROM") {
+            self.advance();
+            let s = self.parse_expr()?;
+            self.expect_sym(")")?;
+            return Ok(Expr::Call {
+                name: "TRIM".to_string(),
+                distinct: false,
+                star: false,
+                args: vec![Expr::String(side), s],
+            });
+        }
+
+        let first = self.parse_expr()?;
+        if self.peek().is_word("FROM") {
+            self.advance();
+            let s = self.parse_expr()?;
+            self.expect_sym(")")?;
+            return Ok(Expr::Call {
+                name: "TRIM".to_string(),
+                distinct: false,
+                star: false,
+                args: vec![Expr::String(side), s, first],
+            });
+        }
+        if has_side {
+            return Err(self.err("expected FROM in TRIM"));
+        }
+        let mut args = vec![Expr::String(side), first];
+        if self.peek().is_sym(",") {
+            self.advance();
+            args.push(self.parse_expr()?);
+        }
+        self.expect_sym(")")?;
+        Ok(Expr::Call {
+            name: "TRIM".to_string(),
+            distinct: false,
+            star: false,
+            args,
         })
     }
 
