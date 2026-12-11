@@ -60,11 +60,19 @@ impl<'a> Parser<'a> {
         self.rest().starts_with(pat)
     }
 
+    #[inline]
     fn skip_ws(&mut self) {
         while self.pos < self.b.len() {
-            let ch = self.rest().chars().next().unwrap();
-            if ch.is_whitespace() {
-                self.pos += ch.len_utf8();
+            let b = self.b[self.pos];
+            if b <= b' ' && matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else if b >= 0x80 {
+                let ch = self.rest().chars().next().unwrap();
+                if ch.is_whitespace() {
+                    self.pos += ch.len_utf8();
+                } else {
+                    break;
+                }
             } else {
                 break;
             }
@@ -149,7 +157,7 @@ impl<'a> Parser<'a> {
             };
             self.pos += 1;
             let val_start = self.pos;
-            let Some(rel_end) = self.b[self.pos..].iter().position(|&c| c == quote) else {
+            let Some(rel_end) = memchr::memchr(quote, &self.b[self.pos..]) else {
                 return Err(xml_err(format!("unterminated attribute '{attr_name}'")));
             };
             let raw_val = &self.s[val_start..val_start + rel_end];
@@ -157,14 +165,16 @@ impl<'a> Parser<'a> {
             el.attrs.push((attr_name, unescape_entities(raw_val)?));
         }
 
-        let mut text = String::new();
-        loop {
-            if self.pos >= self.b.len() {
+        // Fast path for leaf elements with a single text chunk: `<Tag>text</Tag>`
+        if self.pos < self.b.len() && self.b[self.pos] != b'<' {
+            let Some(next_lt) = memchr::memchr(b'<', &self.b[self.pos..]) else {
                 return Err(xml_err(format!("unclosed element <{}>", el.name)));
-            }
-            if self.starts_with("</") {
-                self.pos += 2;
-                let Some(rel_end) = self.b[self.pos..].iter().position(|&c| c == b'>') else {
+            };
+            let after_lt = self.pos + next_lt;
+            if after_lt + 1 < self.b.len() && self.b[after_lt + 1] == b'/' {
+                let chunk = &self.s[self.pos..after_lt];
+                self.pos = after_lt + 2;
+                let Some(rel_end) = memchr::memchr(b'>', &self.b[self.pos..]) else {
                     return Err(xml_err(format!("unterminated end tag for <{}>", el.name)));
                 };
                 let close_name = self.s[self.pos..self.pos + rel_end].trim();
@@ -175,34 +185,63 @@ impl<'a> Parser<'a> {
                     )));
                 }
                 self.pos += rel_end + 1;
-                break;
+                if !chunk.is_empty() {
+                    el.text = Some(unescape_entities(chunk)?);
+                }
+                return Ok(el);
             }
-            if self.starts_with("<![CDATA[") {
-                self.pos += 9;
-                let Some(rel_end) = self.rest().find("]]>") else {
-                    return Err(xml_err("unterminated CDATA section"));
-                };
-                text.push_str(&self.s[self.pos..self.pos + rel_end]);
-                el.cdata = true;
-                self.pos += rel_end + 3;
-                continue;
+        }
+
+        let mut text = String::new();
+        loop {
+            if self.pos >= self.b.len() {
+                return Err(xml_err(format!("unclosed element <{}>", el.name)));
             }
-            if self.starts_with("<!--") {
-                let Some(rel_end) = self.rest().find("-->") else {
-                    return Err(xml_err("unterminated XML comment"));
-                };
-                self.pos += rel_end + 3;
-                continue;
-            }
-            if self.starts_with("<") {
+            if self.b[self.pos] == b'<' {
+                if self.pos + 1 < self.b.len() && self.b[self.pos + 1] == b'/' {
+                    self.pos += 2;
+                    let Some(rel_end) = memchr::memchr(b'>', &self.b[self.pos..]) else {
+                        return Err(xml_err(format!("unterminated end tag for <{}>", el.name)));
+                    };
+                    let close_name = self.s[self.pos..self.pos + rel_end].trim();
+                    if close_name != el.name {
+                        return Err(xml_err(format!(
+                            "mismatched end tag </{close_name}> for <{}>",
+                            el.name
+                        )));
+                    }
+                    self.pos += rel_end + 1;
+                    break;
+                }
+                if self.starts_with("<![CDATA[") {
+                    self.pos += 9;
+                    let Some(rel_end) = self.rest().find("]]>") else {
+                        return Err(xml_err("unterminated CDATA section"));
+                    };
+                    text.push_str(&self.s[self.pos..self.pos + rel_end]);
+                    el.cdata = true;
+                    self.pos += rel_end + 3;
+                    continue;
+                }
+                if self.starts_with("<!--") {
+                    let Some(rel_end) = self.rest().find("-->") else {
+                        return Err(xml_err("unterminated XML comment"));
+                    };
+                    self.pos += rel_end + 3;
+                    continue;
+                }
                 el.children.push(self.parse_element()?);
                 continue;
             }
-            let Some(next_lt) = self.b[self.pos..].iter().position(|&c| c == b'<') else {
+            let Some(next_lt) = memchr::memchr(b'<', &self.b[self.pos..]) else {
                 return Err(xml_err(format!("unclosed element <{}>", el.name)));
             };
             let chunk = &self.s[self.pos..self.pos + next_lt];
-            text.push_str(&unescape_entities(chunk)?);
+            if memchr::memchr(b'&', chunk.as_bytes()).is_none() {
+                text.push_str(chunk);
+            } else {
+                text.push_str(&unescape_entities(chunk)?);
+            }
             self.pos += next_lt;
         }
 
@@ -217,8 +256,9 @@ impl<'a> Parser<'a> {
     }
 }
 
+#[inline]
 fn unescape_entities(input: &str) -> Result<String> {
-    if !input.contains('&') {
+    if memchr::memchr(b'&', input.as_bytes()).is_none() {
         return Ok(input.to_string());
     }
     let mut out = String::with_capacity(input.len());

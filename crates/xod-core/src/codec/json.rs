@@ -7,61 +7,70 @@ use crate::error::{Result, XodError};
 pub fn parse_json(buf: &[u8]) -> Result<Option<Element>> {
     let text = std::str::from_utf8(buf)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let val: Value = serde_json::from_str(text).map_err(|e| XodError::Codec {
+    let mut val: Value = serde_json::from_str(text).map_err(|e| XodError::Codec {
         encoding: "json",
         message: e.to_string(),
     })?;
-    let Some(root) = val.get("$root") else {
+    let Some(root) = val.as_object_mut().and_then(|o| o.remove("$root")) else {
         return Ok(None);
     };
     if root.is_null() {
         return Ok(None);
     }
-    Ok(Some(parse_element(root)?))
+    Ok(Some(parse_element_owned(root)?))
 }
 
-fn parse_element(v: &Value) -> Result<Element> {
-    let obj = v.as_object().ok_or_else(|| XodError::Codec {
-        encoding: "json",
-        message: "expected JSON object for element".to_string(),
-    })?;
-    let name = obj
-        .get("$name")
-        .and_then(Value::as_str)
-        .ok_or_else(|| XodError::Codec {
+fn parse_element_owned(v: Value) -> Result<Element> {
+    let Value::Object(mut obj) = v else {
+        return Err(XodError::Codec {
             encoding: "json",
-            message: "element missing string '$name'".to_string(),
-        })?
-        .to_string();
+            message: "expected JSON object for element".to_string(),
+        });
+    };
+    let name = match obj.remove("$name") {
+        Some(Value::String(s)) => s,
+        _ => {
+            return Err(XodError::Codec {
+                encoding: "json",
+                message: "element missing string '$name'".to_string(),
+            });
+        }
+    };
     let mut el = Element::new(name);
 
-    if let Some(attrs) = obj.get("$attrs").and_then(Value::as_object) {
+    if let Some(Value::Object(attrs)) = obj.remove("$attrs") {
+        el.attrs.reserve(attrs.len());
         for (k, av) in attrs {
-            let s = av.as_str().ok_or_else(|| XodError::Codec {
-                encoding: "json",
-                message: format!("attribute '{k}' is not a string"),
-            })?;
-            el.attrs.push((k.clone(), s.to_string()));
+            let Value::String(s) = av else {
+                return Err(XodError::Codec {
+                    encoding: "json",
+                    message: format!("attribute '{k}' is not a string"),
+                });
+            };
+            el.attrs.push((k, s));
         }
     }
 
-    if let Some(children) = obj.get("$children").and_then(Value::as_array) {
+    if let Some(Value::Array(children)) = obj.remove("$children") {
+        el.children.reserve(children.len());
         for c in children {
-            el.children.push(parse_element(c)?);
+            el.children.push(parse_element_owned(c)?);
         }
     }
 
-    if let Some(val) = obj.get("$value") {
+    if let Some(val) = obj.remove("$value") {
         if !val.is_null() {
-            let s = val.as_str().ok_or_else(|| XodError::Codec {
-                encoding: "json",
-                message: "'$value' is not a string".to_string(),
-            })?;
-            el.text = Some(s.to_string());
+            let Value::String(s) = val else {
+                return Err(XodError::Codec {
+                    encoding: "json",
+                    message: "'$value' is not a string".to_string(),
+                });
+            };
+            el.text = Some(s);
         }
     }
 
-    el.cdata = obj.get("$cdata").and_then(Value::as_bool).unwrap_or(false);
+    el.cdata = obj.remove("$cdata").and_then(|v| v.as_bool()).unwrap_or(false);
     Ok(el)
 }
 

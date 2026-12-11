@@ -413,6 +413,14 @@ fn key_v2(col_type: &ColumnType, text: &str) -> Result<Option<String>> {
             Ok(Some(format!("{flipped:020}")))
         }
         ColumnType::Text | ColumnType::Uuid => Ok(Some(text.to_string())),
+        ColumnType::Bool => Ok(Some(
+            if text.eq_ignore_ascii_case("true") {
+                "1"
+            } else {
+                "0"
+            }
+            .to_string(),
+        )),
         other => Err(XodError::Index {
             file: "norm_key".to_string(),
             message: format!("no v2 key rule for type {other:?}"),
@@ -447,9 +455,11 @@ fn decimal_key_v2(text: &str) -> String {
 
 fn key_v1(col_type: &ColumnType, text: &str) -> Result<Option<String>> {
     match col_type {
-        ColumnType::Enum(_) | ColumnType::Text | ColumnType::Uuid | ColumnType::Char => {
-            Ok(Some(text.to_string()))
-        }
+        ColumnType::Enum(_)
+        | ColumnType::Text
+        | ColumnType::Uuid
+        | ColumnType::Char
+        | ColumnType::Bool => Ok(Some(text.to_string())),
         ColumnType::Int | ColumnType::Decimal => {
             let (neg, rest) = match text.strip_prefix('-') {
                 Some(r) => (true, r),

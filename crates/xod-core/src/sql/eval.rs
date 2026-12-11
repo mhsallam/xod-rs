@@ -1,6 +1,6 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
@@ -43,9 +43,9 @@ impl SourceBinding {
 /// One row value for a single source in `ScopeRow`.
 #[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone)]
-enum SourceRow {
+enum SourceRow<'a> {
     TableRow {
-        table_name: String,
+        table_name: &'a str,
         row_idx: usize,
     },
     DerivedRow(Vec<SqlValue>),
@@ -54,9 +54,51 @@ enum SourceRow {
 }
 
 #[derive(Debug, Clone)]
-struct ScopeRow {
-    /// Parallel to `bindings`.
-    rows: Vec<SourceRow>,
+enum ScopeRow<'a> {
+    /// Zero-allocation fast path for single-table queries (no `Vec` heap allocation per row!).
+    Single(SourceRow<'a>),
+    /// General multi-source row for joined queries.
+    Multi(Vec<SourceRow<'a>>),
+}
+
+impl<'a> ScopeRow<'a> {
+    #[inline]
+    fn get(&self, idx: usize) -> &SourceRow<'a> {
+        match self {
+            Self::Single(r) => r,
+            Self::Multi(v) => &v[idx],
+        }
+    }
+
+    fn into_vec_with_push(self, next: SourceRow<'a>) -> Self {
+        match self {
+            Self::Single(first) => Self::Multi(vec![first, next]),
+            Self::Multi(mut v) => {
+                v.push(next);
+                Self::Multi(v)
+            }
+        }
+    }
+
+    fn clone_with_push(&self, next: SourceRow<'a>) -> Self {
+        match self {
+            Self::Single(first) => Self::Multi(vec![first.clone(), next]),
+            Self::Multi(v) => {
+                let mut nv = Vec::with_capacity(v.len() + 1);
+                nv.extend_from_slice(v);
+                nv.push(next);
+                Self::Multi(nv)
+            }
+        }
+    }
+
+    fn nulls(len: usize) -> Self {
+        if len == 1 {
+            Self::Single(SourceRow::NullRow)
+        } else {
+            Self::Multi(vec![SourceRow::NullRow; len])
+        }
+    }
 }
 
 struct EvalContext<'a> {
@@ -375,18 +417,18 @@ fn eval_explain(ctx: &EvalContext<'_>, query: &Query) -> Result<SqlResult, SqlEr
     })
 }
 
-struct OuterScope<'a> {
+struct OuterScope<'a, 'db> {
     bindings: &'a [SourceBinding],
-    row: &'a ScopeRow,
+    row: &'a ScopeRow<'db>,
 }
 
-fn eval_query(
-    ctx: &EvalContext<'_>,
+fn eval_query<'db>(
+    ctx: &EvalContext<'db>,
     query: &Query,
-    outer: Option<&OuterScope<'_>>,
+    outer: Option<&OuterScope<'_, 'db>>,
 ) -> Result<SqlResult, SqlError> {
     let mut bindings: Vec<SourceBinding> = Vec::new();
-    let mut rows: Vec<ScopeRow> = Vec::new();
+    let mut rows: Vec<ScopeRow<'db>> = Vec::new();
 
     // 1. Evaluate FROM source
     match &query.from {
@@ -395,7 +437,8 @@ fn eval_query(
             let bind_alias = alias
                 .clone()
                 .unwrap_or_else(|| table_name.rsplit('.').next().unwrap_or(&table_name).to_string());
-            let table = &ctx.db.tables[&table_name];
+            let (table_key, table) = ctx.db.tables.get_key_value(&table_name).unwrap();
+            let t_ref: &'db str = table_key.as_str();
 
             // Index fast-path (PLAN-045 §10): for a single-table query with an indexed predicate
             // (=, <, <=, >, >=, BETWEEN, IN), narrow candidate rows via .xidx.
@@ -410,22 +453,20 @@ fn eval_query(
             };
 
             if let Some(indices) = candidate_indices {
+                rows.reserve(indices.len());
                 for idx in indices {
-                    rows.push(ScopeRow {
-                        rows: vec![SourceRow::TableRow {
-                            table_name: table_name.clone(),
-                            row_idx: idx,
-                        }],
-                    });
+                    rows.push(ScopeRow::Single(SourceRow::TableRow {
+                        table_name: t_ref,
+                        row_idx: idx,
+                    }));
                 }
             } else {
+                rows.reserve(table.rows.len());
                 for idx in 0..table.rows.len() {
-                    rows.push(ScopeRow {
-                        rows: vec![SourceRow::TableRow {
-                            table_name: table_name.clone(),
-                            row_idx: idx,
-                        }],
-                    });
+                    rows.push(ScopeRow::Single(SourceRow::TableRow {
+                        table_name: t_ref,
+                        row_idx: idx,
+                    }));
                 }
             }
             bindings.push(SourceBinding::Table {
@@ -435,10 +476,9 @@ fn eval_query(
         }
         FromSource::Subquery { query: sub, alias } => {
             let sub_res = eval_query(ctx, sub, outer)?;
+            rows.reserve(sub_res.rows.len());
             for r in sub_res.rows {
-                rows.push(ScopeRow {
-                    rows: vec![SourceRow::DerivedRow(r)],
-                });
+                rows.push(ScopeRow::Single(SourceRow::DerivedRow(r)));
             }
             bindings.push(SourceBinding::Derived {
                 alias: alias.clone(),
@@ -464,19 +504,24 @@ fn eval_query(
                 row_idx,
             }) = parent_row_opt
             {
-                let parent_row = &ctx.db.tables[&pt].rows[row_idx];
+                let parent_row = &ctx.db.tables[pt].rows[row_idx];
                 if let Some((_, FieldValue::MultiRef { targets, .. })) = parent_row
                     .fields
                     .iter()
                     .find(|(k, _)| k.eq_ignore_ascii_case(collection))
                 {
                     for tgt in targets {
-                        rows.push(ScopeRow {
-                            rows: vec![SourceRow::TableRow {
-                                table_name: tgt.table.clone(),
-                                row_idx: tgt.row_index,
-                            }],
-                        });
+                        let t_ref: &'db str = ctx
+                            .db
+                            .tables
+                            .get_key_value(&tgt.table)
+                            .unwrap()
+                            .0
+                            .as_str();
+                        rows.push(ScopeRow::Single(SourceRow::TableRow {
+                            table_name: t_ref,
+                            row_idx: tgt.row_index,
+                        }));
                     }
                 }
             }
@@ -499,19 +544,20 @@ fn eval_query(
                         .unwrap_or(&table_name)
                         .to_string()
                 });
-                let right_len = ctx.db.tables[&table_name].rows.len();
+                let (table_key, right_table) = ctx.db.tables.get_key_value(&table_name).unwrap();
+                let t_ref: &'db str = table_key.as_str();
+                let right_len = right_table.rows.len();
                 bindings.push(SourceBinding::Table {
                     alias: bind_alias,
-                    table_name: table_name.clone(),
+                    table_name,
                 });
 
                 let mut next_rows = Vec::new();
                 for left in rows {
                     let mut matched = false;
                     for ridx in 0..right_len {
-                        let mut cand = left.clone();
-                        cand.rows.push(SourceRow::TableRow {
-                            table_name: table_name.clone(),
+                        let cand = left.clone_with_push(SourceRow::TableRow {
+                            table_name: t_ref,
                             row_idx: ridx,
                         });
                         let ok = match &join.on {
@@ -524,9 +570,7 @@ fn eval_query(
                         }
                     }
                     if !matched && join.kind == JoinKind::Left {
-                        let mut cand = left;
-                        cand.rows.push(SourceRow::NullRow);
-                        next_rows.push(cand);
+                        next_rows.push(left.into_vec_with_push(SourceRow::NullRow));
                     }
                 }
                 rows = next_rows;
@@ -541,8 +585,7 @@ fn eval_query(
                 for left in rows {
                     let mut matched = false;
                     for r in &sub_res.rows {
-                        let mut cand = left.clone();
-                        cand.rows.push(SourceRow::DerivedRow(r.clone()));
+                        let cand = left.clone_with_push(SourceRow::DerivedRow(r.clone()));
                         let ok = match &join.on {
                             Some(on_expr) => eval_predicate(ctx, on_expr, &bindings, &cand, outer)?,
                             None => true,
@@ -553,9 +596,7 @@ fn eval_query(
                         }
                     }
                     if !matched && join.kind == JoinKind::Left {
-                        let mut cand = left;
-                        cand.rows.push(SourceRow::NullRow);
-                        next_rows.push(cand);
+                        next_rows.push(left.into_vec_with_push(SourceRow::NullRow));
                     }
                 }
                 rows = next_rows;
@@ -581,9 +622,9 @@ fn eval_query(
                 for left in rows {
                     let mut matched = false;
                     if let SourceRow::TableRow {
-                        table_name: ref pt,
+                        table_name: pt,
                         row_idx,
-                    } = left.rows[parent_idx]
+                    } = *left.get(parent_idx)
                     {
                         let parent_row = &ctx.db.tables[pt].rows[row_idx];
                         if let Some((_, FieldValue::MultiRef { targets, .. })) = parent_row
@@ -592,9 +633,15 @@ fn eval_query(
                             .find(|(k, _)| k.eq_ignore_ascii_case(collection))
                         {
                             for tgt in targets {
-                                let mut cand = left.clone();
-                                cand.rows.push(SourceRow::TableRow {
-                                    table_name: tgt.table.clone(),
+                                let t_ref: &'db str = ctx
+                                    .db
+                                    .tables
+                                    .get_key_value(&tgt.table)
+                                    .unwrap()
+                                    .0
+                                    .as_str();
+                                let cand = left.clone_with_push(SourceRow::TableRow {
+                                    table_name: t_ref,
                                     row_idx: tgt.row_index,
                                 });
                                 let ok = match &join.on {
@@ -611,9 +658,7 @@ fn eval_query(
                         }
                     }
                     if !matched && join.kind == JoinKind::Left {
-                        let mut cand = left;
-                        cand.rows.push(SourceRow::NullRow);
-                        next_rows.push(cand);
+                        next_rows.push(left.into_vec_with_push(SourceRow::NullRow));
                     }
                 }
                 rows = next_rows;
@@ -668,34 +713,50 @@ fn eval_query(
             validate_grouped_expr(h, &query.group_by)?;
         }
 
-        // Partition rows into groups preserving insertion order
+        // Partition rows into groups preserving insertion order (O(1) HashMap lookup, no BTreeMap overhead)
         let mut group_order: Vec<String> = Vec::new();
-        let mut groups: BTreeMap<String, Vec<ScopeRow>> = BTreeMap::new();
+        let mut groups: HashMap<String, Vec<ScopeRow<'db>>> = HashMap::new();
 
         if query.group_by.is_empty() {
             // Single global group (even when 0 input rows!)
             group_order.push(String::new());
             groups.insert(String::new(), rows);
-        } else {
+        } else if query.group_by.len() == 1 {
+            let ge = &query.group_by[0];
             for row in rows {
-                let mut key_parts = Vec::with_capacity(query.group_by.len());
+                let v = eval_expr(ctx, ge, &bindings, &row, outer, None)?;
+                let gk = group_key(&v);
+                if let Some(vec) = groups.get_mut(&gk) {
+                    vec.push(row);
+                } else {
+                    group_order.push(gk.clone());
+                    groups.insert(gk, vec![row]);
+                }
+            }
+        } else {
+            let mut key_parts = Vec::with_capacity(query.group_by.len());
+            for row in rows {
+                key_parts.clear();
                 for ge in &query.group_by {
                     let v = eval_expr(ctx, ge, &bindings, &row, outer, None)?;
                     key_parts.push(group_key(&v));
                 }
                 let gk = key_parts.join("\x1f");
-                if !groups.contains_key(&gk) {
+                if let Some(vec) = groups.get_mut(&gk) {
+                    vec.push(row);
+                } else {
                     group_order.push(gk.clone());
+                    groups.insert(gk, vec![row]);
                 }
-                groups.entry(gk).or_default().push(row);
             }
         }
 
         for gk in group_order {
             let group_rows = groups.remove(&gk).unwrap_or_default();
-            let rep = group_rows.first().cloned().unwrap_or(ScopeRow {
-                rows: vec![SourceRow::NullRow; bindings.len()],
-            });
+            let rep = group_rows
+                .first()
+                .cloned()
+                .unwrap_or_else(|| ScopeRow::nulls(bindings.len()));
             if let Some(ref h) = query.having {
                 let hv = eval_expr(ctx, h, &bindings, &rep, outer, Some(&group_rows))?;
                 if !matches!(hv, SqlValue::Bool(true)) {
@@ -1123,15 +1184,15 @@ fn find_table_binding(bindings: &[SourceBinding], qualifier: &str) -> Result<(us
     Err(SqlError::unknown_table(qualifier))
 }
 
-fn lookup_alias_in_bindings(
+fn lookup_alias_in_bindings<'db>(
     bindings: &[SourceBinding],
-    row: &ScopeRow,
+    row: &ScopeRow<'db>,
     qualifier: &str,
-) -> Result<(String, Option<SourceRow>), SqlError> {
+) -> Result<(String, Option<SourceRow<'db>>), SqlError> {
     for (i, b) in bindings.iter().enumerate() {
         if b.alias().eq_ignore_ascii_case(qualifier) {
             if let SourceBinding::Table { table_name, .. } = b {
-                return Ok((table_name.clone(), Some(row.rows[i].clone())));
+                return Ok((table_name.clone(), Some(row.get(i).clone())));
             }
         }
     }
@@ -1317,11 +1378,11 @@ fn validate_grouped_expr(expr: &Expr, group_by: &[Expr]) -> Result<(), SqlError>
 }
 
 /// Infers canonical column name and static `SqlType` of an expression, checking `XQ003`/`XQ004`/`XQ005`.
-fn infer_expr_meta(
-    ctx: &EvalContext<'_>,
+fn infer_expr_meta<'db>(
+    ctx: &EvalContext<'db>,
     expr: &Expr,
     bindings: &[SourceBinding],
-    outer: Option<&OuterScope<'_>>,
+    outer: Option<&OuterScope<'_, 'db>>,
 ) -> Result<(String, SqlType), SqlError> {
     match expr {
         Expr::Null => Ok(("?column?".to_string(), SqlType::Null)),
@@ -1565,11 +1626,11 @@ fn infer_arith_type(a: SqlType, b: SqlType) -> Result<SqlType, SqlError> {
     }
 }
 
-fn infer_path_meta(
-    ctx: &EvalContext<'_>,
+fn infer_path_meta<'db>(
+    ctx: &EvalContext<'db>,
     parts: &[String],
     bindings: &[SourceBinding],
-    outer: Option<&OuterScope<'_>>,
+    outer: Option<&OuterScope<'_, 'db>>,
 ) -> Result<(String, SqlType), SqlError> {
     if parts.len() == 1 {
         let name = &parts[0];
@@ -1662,15 +1723,15 @@ fn lookup_binding_col_meta(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_order_expr(
-    ctx: &EvalContext<'_>,
+fn eval_order_expr<'db>(
+    ctx: &EvalContext<'db>,
     expr: &Expr,
     columns: &[SqlColumn],
     projected: &[SqlValue],
     bindings: &[SourceBinding],
-    row: &ScopeRow,
-    outer: Option<&OuterScope<'_>>,
-    group: Option<&[ScopeRow]>,
+    row: &ScopeRow<'db>,
+    outer: Option<&OuterScope<'_, 'db>>,
+    group: Option<&[ScopeRow<'db>]>,
 ) -> Result<SqlValue, SqlError> {
     if let Expr::Path(parts) = expr {
         if parts.len() == 1 {
@@ -1685,12 +1746,12 @@ fn eval_order_expr(
     eval_expr(ctx, expr, bindings, row, outer, group)
 }
 
-fn eval_predicate(
-    ctx: &EvalContext<'_>,
+fn eval_predicate<'db>(
+    ctx: &EvalContext<'db>,
     expr: &Expr,
     bindings: &[SourceBinding],
-    row: &ScopeRow,
-    outer: Option<&OuterScope<'_>>,
+    row: &ScopeRow<'db>,
+    outer: Option<&OuterScope<'_, 'db>>,
 ) -> Result<bool, SqlError> {
     Ok(matches!(
         eval_expr(ctx, expr, bindings, row, outer, None)?,
@@ -1698,13 +1759,13 @@ fn eval_predicate(
     ))
 }
 
-fn eval_expr(
-    ctx: &EvalContext<'_>,
+fn eval_expr<'db>(
+    ctx: &EvalContext<'db>,
     expr: &Expr,
     bindings: &[SourceBinding],
-    row: &ScopeRow,
-    outer: Option<&OuterScope<'_>>,
-    group: Option<&[ScopeRow]>,
+    row: &ScopeRow<'db>,
+    outer: Option<&OuterScope<'_, 'db>>,
+    group: Option<&[ScopeRow<'db>]>,
 ) -> Result<SqlValue, SqlError> {
     match expr {
         Expr::Null => Ok(SqlValue::Null),
@@ -2074,24 +2135,24 @@ fn eval_expr(
     }
 }
 
-fn eval_path(
-    ctx: &EvalContext<'_>,
+fn eval_path<'db>(
+    ctx: &EvalContext<'db>,
     parts: &[String],
     bindings: &[SourceBinding],
-    row: &ScopeRow,
-    outer: Option<&OuterScope<'_>>,
+    row: &ScopeRow<'db>,
+    outer: Option<&OuterScope<'_, 'db>>,
 ) -> Result<SqlValue, SqlError> {
     if parts.len() == 1 {
         let col = &parts[0];
         for (i, b) in bindings.iter().enumerate() {
             if lookup_binding_col_meta(ctx, b, col).is_some() {
-                return read_source_col(ctx, b, &row.rows[i], col);
+                return read_source_col(ctx, b, row.get(i), col);
             }
         }
         if let Some(o) = outer {
             for (i, b) in o.bindings.iter().enumerate() {
                 if lookup_binding_col_meta(ctx, b, col).is_some() {
-                    return read_source_col(ctx, b, &o.row.rows[i], col);
+                    return read_source_col(ctx, b, o.row.get(i), col);
                 }
             }
         }
@@ -2103,14 +2164,14 @@ fn eval_path(
         .iter()
         .enumerate()
         .find(|(_, b)| b.alias().eq_ignore_ascii_case(qual))
-        .map(|(i, b)| (b, &row.rows[i]))
+        .map(|(i, b)| (b, row.get(i)))
         .or_else(|| {
             outer.and_then(|o| {
                 o.bindings
                     .iter()
                     .enumerate()
                     .find(|(_, b)| b.alias().eq_ignore_ascii_case(qual))
-                    .map(|(i, b)| (b, &o.row.rows[i]))
+                    .map(|(i, b)| (b, o.row.get(i)))
             })
         })
         .ok_or_else(|| SqlError::unknown_column(&parts.join(".")))?;
@@ -2125,7 +2186,7 @@ fn eval_path(
             Ok(vals[idx].clone())
         }
         (SourceBinding::Table { .. }, SourceRow::TableRow { table_name, row_idx }) => {
-            let mut cur_table = table_name.as_str();
+            let mut cur_table = *table_name;
             let mut cur_idx = *row_idx;
             for step in &parts[1..parts.len() - 1] {
                 let r = &ctx.db.tables[cur_table].rows[cur_idx];
@@ -2151,16 +2212,16 @@ fn eval_path(
     }
 }
 
-fn read_source_col(
-    ctx: &EvalContext<'_>,
+fn read_source_col<'db>(
+    ctx: &EvalContext<'db>,
     binding: &SourceBinding,
-    source_row: &SourceRow,
+    source_row: &SourceRow<'db>,
     col: &str,
 ) -> Result<SqlValue, SqlError> {
     match (binding, source_row) {
         (_, SourceRow::NullRow) => Ok(SqlValue::Null),
         (SourceBinding::Table { .. }, SourceRow::TableRow { table_name, row_idx }) => {
-            let r = &ctx.db.tables[table_name].rows[*row_idx];
+            let r = &ctx.db.tables[*table_name].rows[*row_idx];
             Ok(ctx.read_row_column(table_name, r, col))
         }
         (SourceBinding::Derived { columns, .. }, SourceRow::DerivedRow(vals)) => {
@@ -2257,15 +2318,15 @@ fn eval_f64_arith(op: BinOp, a: f64, b: f64) -> f64 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn eval_aggregate(
-    ctx: &EvalContext<'_>,
+fn eval_aggregate<'db>(
+    ctx: &EvalContext<'db>,
     name: &str,
     distinct: bool,
     star: bool,
     args: &[Expr],
     bindings: &[SourceBinding],
-    outer: Option<&OuterScope<'_>>,
-    group: &[ScopeRow],
+    outer: Option<&OuterScope<'_, 'db>>,
+    group: &[ScopeRow<'db>],
 ) -> Result<SqlValue, SqlError> {
     if name == "COUNT" && star {
         return Ok(SqlValue::Integer(group.len() as i64));

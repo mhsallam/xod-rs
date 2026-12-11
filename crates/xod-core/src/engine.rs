@@ -619,6 +619,28 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
         Ok(())
     }
 
+    /// Registers a strongly-typed [`XodEntity`](crate::entity::XodEntity) table.
+    pub fn register_entity<T: crate::entity::XodEntity>(&mut self) -> Result<()> {
+        self.register_table(T::table_spec())
+    }
+
+    /// Inserts a strongly-typed [`XodEntity`](crate::entity::XodEntity).
+    pub fn insert_entity<T: crate::entity::XodEntity>(&mut self, entity: &T) -> Result<String> {
+        self.insert(T::table_name(), entity.to_fields())
+    }
+
+    /// Atomically inserts a batch of strongly-typed entities.
+    pub fn insert_entities<T: crate::entity::XodEntity>(&mut self, items: &[T]) -> Result<Vec<String>> {
+        let rows = items.iter().map(T::to_fields).collect();
+        self.insert_batch(T::table_name(), rows)
+    }
+
+    /// Reads all rows of `T` as strongly-typed Rust structs.
+    pub fn select_entities<T: crate::entity::XodEntity>(&self) -> Result<Vec<T>> {
+        let snap = self.open_snapshot()?;
+        snap.select_entities::<T>()
+    }
+
     /// Starts an explicit transaction. All changes stay buffered until [`commit`](Self::commit)
     /// or are discarded cleanly by [`rollback`](Self::rollback).
     pub fn begin_transaction(&mut self) -> Result<()> {

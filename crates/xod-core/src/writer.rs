@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 
-use crate::codec::{write_doc, Encoding};
+use crate::codec::{write_doc, write_i32_le, write_leb128_str, Encoding};
 use crate::database::{Database, FieldValue, Row};
 use crate::dom::Element;
 use crate::error::Result;
@@ -397,6 +398,9 @@ impl DatabaseBuilder {
             }
 
             let num_pages = table.rows.len().div_ceil(page_size);
+            let mut page_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+            let mut bin_raw: Vec<u8> = Vec::with_capacity(64 * 1024);
+
             for p_idx in 0..num_pages {
                 let start = p_idx * page_size;
                 let end = (start + page_size).min(table.rows.len());
@@ -407,24 +411,13 @@ impl DatabaseBuilder {
                 page_ref.set_attr("file", page_file.clone());
                 page_ref.set_attr("count", (end - start).to_string());
 
-                let mut page_doc = Element::new("TablePage");
-                let mut rows_el = Element::new("Rows");
                 let mut page_ranges: BTreeMap<String, (String, String)> = BTreeMap::new();
-                for (offset, row_fields) in table.rows[start..end].iter().enumerate() {
-                    let row_code = format!("r{}", offset + 1);
-                    let full_code = format!("{page_code}.{row_code}");
-                    let mut row_el = Element::new("Row");
-                    row_el.set_attr("code", row_code);
-                    let mut ent = Element::new(table.entity_name.clone());
-                    for (k, v) in row_fields {
-                        let mut fe = Element::new(k.clone());
-                        match v {
-                            Some(s) if !s.is_empty() => fe.text = Some(s.clone()),
-                            Some(_) => {}
-                            None => fe.set_attr("nil", "true"),
-                        }
-                        ent.children.push(fe);
+                let slice = &table.rows[start..end];
 
+                // Update indexes and per-page min/max ranges
+                for (offset, row_fields) in slice.iter().enumerate() {
+                    let full_code = format!("{page_code}.r{}", offset + 1);
+                    for (k, v) in row_fields {
                         if let Some(bucket) = idx_props.get_mut(k) {
                             if let Some(ct) = table.schema.get(k) {
                                 if let Some(nk) = norm_key(ct, v.as_deref(), 2)? {
@@ -444,8 +437,6 @@ impl DatabaseBuilder {
                             }
                         }
                     }
-                    row_el.children.push(ent);
-                    rows_el.children.push(row_el);
                 }
                 for (prop, (lo, hi)) in page_ranges {
                     let mut r_el = Element::new("Range");
@@ -455,11 +446,40 @@ impl DatabaseBuilder {
                     page_ref.children.push(r_el);
                 }
                 pages_el.children.push(page_ref);
-                page_doc.children.push(rows_el);
 
-                let page_bytes = write_doc(&page_doc, options.encoding)?;
-                bytes_written += page_bytes.len();
-                target.write_file(&page_file, &page_bytes)?;
+                // Zero-DOM streaming page serialization directly into reusable buffer!
+                page_buf.clear();
+                match options.encoding {
+                    Encoding::Xml => {
+                        stream_page_xml(&table.entity_name, slice, &mut page_buf);
+                    }
+                    Encoding::Json => {
+                        stream_page_json(&table.entity_name, slice, &mut page_buf);
+                    }
+                    Encoding::Binary => {
+                        bin_raw.clear();
+                        stream_page_binary_raw(&table.entity_name, slice, &mut bin_raw);
+                        page_buf.extend_from_slice(b"XODB");
+                        page_buf.push(2u8);
+                        {
+                            let mut comp =
+                                brotli::CompressorWriter::new(&mut page_buf, 4096, 4, 22);
+                            comp.write_all(&bin_raw).map_err(|e| {
+                                crate::error::XodError::Codec {
+                                    encoding: "binary",
+                                    message: format!("brotli compression failed: {e}"),
+                                }
+                            })?;
+                            comp.flush().map_err(|e| crate::error::XodError::Codec {
+                                encoding: "binary",
+                                message: format!("brotli flush failed: {e}"),
+                            })?;
+                        }
+                    }
+                }
+
+                bytes_written += page_buf.len();
+                target.write_file(&page_file, &page_buf)?;
                 total_pages += 1;
                 total_rows += end - start;
             }
@@ -485,5 +505,183 @@ impl DatabaseBuilder {
             indexes: total_indexes,
             bytes_written,
         })
+    }
+}
+
+fn stream_page_xml(entity_name: &str, rows: &[Vec<(String, Option<String>)>], out: &mut Vec<u8>) {
+    out.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<TablePage><Rows>");
+    for (offset, row_fields) in rows.iter().enumerate() {
+        let _ = write!(out, "<Row code=\"r{}\"><{entity_name}>", offset + 1);
+        for (k, v) in row_fields {
+            match v {
+                None => {
+                    out.push(b'<');
+                    out.extend_from_slice(k.as_bytes());
+                    out.extend_from_slice(b" nil=\"true\" />");
+                }
+                Some(s) if s.is_empty() => {
+                    out.push(b'<');
+                    out.extend_from_slice(k.as_bytes());
+                    out.extend_from_slice(b" />");
+                }
+                Some(s) => {
+                    out.push(b'<');
+                    out.extend_from_slice(k.as_bytes());
+                    out.push(b'>');
+                    write_xml_escaped_bytes(s, out);
+                    out.extend_from_slice(b"</");
+                    out.extend_from_slice(k.as_bytes());
+                    out.push(b'>');
+                }
+            }
+        }
+        out.extend_from_slice(b"</");
+        out.extend_from_slice(entity_name.as_bytes());
+        out.extend_from_slice(b"></Row>");
+    }
+    out.extend_from_slice(b"</Rows></TablePage>");
+}
+
+fn write_xml_escaped_bytes(s: &str, out: &mut Vec<u8>) {
+    let bytes = s.as_bytes();
+    let needs_escape = bytes
+        .iter()
+        .any(|&b| b == b'&' || b == b'<' || b == b'>' || b == b'\r' || (b < 0x20 && b != b'\n' && b != b'\t'));
+    if !needs_escape {
+        out.extend_from_slice(bytes);
+        return;
+    }
+    for ch in s.chars() {
+        match ch {
+            '&' => out.extend_from_slice(b"&amp;"),
+            '<' => out.extend_from_slice(b"&lt;"),
+            '>' => out.extend_from_slice(b"&gt;"),
+            '\r' => out.extend_from_slice(b"&#xD;"),
+            c if (c as u32) < 0x20 && c != '\n' && c != '\t' => {
+                let _ = write!(out, "&#x{:X};", c as u32);
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+}
+
+fn stream_page_json(entity_name: &str, rows: &[Vec<(String, Option<String>)>], out: &mut Vec<u8>) {
+    out.extend_from_slice(
+        b"{\"$root\":{\"$name\":\"TablePage\",\"$children\":[{\"$name\":\"Rows\",\"$children\":[",
+    );
+    for (offset, row_fields) in rows.iter().enumerate() {
+        if offset > 0 {
+            out.push(b',');
+        }
+        let _ = write!(
+            out,
+            "{{\"$name\":\"Row\",\"$attrs\":{{\"code\":\"r{}\"}},\"$children\":[{{\"$name\":",
+            offset + 1
+        );
+        write_json_str(entity_name, out);
+        out.extend_from_slice(b",\"$children\":[");
+        for (fi, (k, v)) in row_fields.iter().enumerate() {
+            if fi > 0 {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"{\"$name\":");
+            write_json_str(k, out);
+            match v {
+                None => out.extend_from_slice(b",\"$attrs\":{\"nil\":\"true\"}}"),
+                Some(s) if s.is_empty() => out.push(b'}'),
+                Some(s) => {
+                    out.extend_from_slice(b",\"$value\":");
+                    write_json_str(s, out);
+                    out.push(b'}');
+                }
+            }
+        }
+        out.extend_from_slice(b"]}]}");
+    }
+    out.extend_from_slice(b"]}]}}");
+}
+
+fn write_json_str(s: &str, out: &mut Vec<u8>) {
+    out.push(b'"');
+    let bytes = s.as_bytes();
+    if !bytes.iter().any(|&b| b == b'"' || b == b'\\' || b < 0x20) {
+        out.extend_from_slice(bytes);
+        out.push(b'"');
+        return;
+    }
+    for ch in s.chars() {
+        match ch {
+            '"' => out.extend_from_slice(b"\\\""),
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            '\t' => out.extend_from_slice(b"\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
+}
+
+fn stream_page_binary_raw(
+    entity_name: &str,
+    rows: &[Vec<(String, Option<String>)>],
+    out: &mut Vec<u8>,
+) {
+    out.push(1u8); // has_root
+    write_leb128_str(out, "TablePage");
+    write_i32_le(out, 0);
+    write_i32_le(out, 1); // 1 child: Rows
+    write_leb128_str(out, "Rows");
+    write_i32_le(out, 0);
+    write_i32_le(out, rows.len() as i32);
+
+    let mut code_buf = String::with_capacity(16);
+    for (offset, row_fields) in rows.iter().enumerate() {
+        write_leb128_str(out, "Row");
+        write_i32_le(out, 1); // 1 attr: code
+        write_leb128_str(out, "code");
+        code_buf.clear();
+        {
+            use std::fmt::Write as _;
+            let _ = write!(&mut code_buf, "r{}", offset + 1);
+        }
+        write_leb128_str(out, &code_buf);
+        write_i32_le(out, 1); // 1 child: entity
+
+        write_leb128_str(out, entity_name);
+        write_i32_le(out, 0);
+        write_i32_le(out, row_fields.len() as i32);
+        for (k, v) in row_fields {
+            write_leb128_str(out, k);
+            match v {
+                None => {
+                    write_i32_le(out, 1);
+                    write_leb128_str(out, "nil");
+                    write_leb128_str(out, "true");
+                    write_i32_le(out, 0);
+                    out.push(0u8); // empty
+                }
+                Some(s) if s.is_empty() => {
+                    write_i32_le(out, 0);
+                    write_i32_le(out, 0);
+                    out.push(0u8); // empty
+                }
+                Some(s) => {
+                    write_i32_le(out, 0);
+                    write_i32_le(out, 0);
+                    out.push(1u8); // text
+                    write_leb128_str(out, s);
+                }
+            }
+        }
     }
 }

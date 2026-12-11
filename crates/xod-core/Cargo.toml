@@ -20,6 +20,7 @@ brotli = { workspace = true, optional = true }
 brotli-decompressor.workspace = true
 hmac.workspace = true
 md-5.workspace = true
+memchr.workspace = true
 pbkdf2.workspace = true
 rust_decimal.workspace = true
 serde.workspace = true

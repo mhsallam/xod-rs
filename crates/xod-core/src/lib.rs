@@ -5,6 +5,7 @@ pub mod database;
 pub mod dom;
 #[cfg(feature = "write")]
 pub mod engine;
+pub mod entity;
 pub mod error;
 pub mod index;
 pub mod lazy;
@@ -31,6 +32,7 @@ pub use engine::{
     recover_storage, CascadeRule, ColumnSpec, CryptoSpec, DurabilityMode, EngineOptions,
     RecoveryReport, TableSpec, XodEngine,
 };
+pub use entity::{row_field_str, XodEntity, XodField};
 pub use error::{Result, XodError};
 pub use index::{
     encode_index_delta, norm_key, read_index, write_index_v2, IndexDeltaOp, IndexForm, TableIndex,
@@ -314,5 +316,51 @@ mod tests {
         let range_found = lazy.range_by_index("Item", "Id", Some("21"), Some("30")).unwrap();
         assert_eq!(range_found.len(), 10);
         assert_eq!(lazy.pages_loaded(), 1, "same page is cached; still only 1 page loaded");
+    }
+
+    #[cfg(feature = "write")]
+    #[test]
+    fn typed_xod_entity_macro_roundtrip() {
+        define_xod_entity!(
+            #[derive(Debug, PartialEq)]
+            struct Product => "Shop.Product" {
+                id: i64 => "Id" [key, autonumber],
+                sku: String => "Sku" [required, unique],
+                name: String => "Name" [required],
+                weight: Option<f64> => "Weight",
+                active: bool => "Active" [indexed],
+            }
+        );
+
+        let mem = MemoryStorage::new();
+        let mut eng = XodEngine::open_or_create(mem, EngineOptions::default()).unwrap();
+        eng.register_entity::<Product>().unwrap();
+        eng.insert_entities(&[
+            Product {
+                id: 0,
+                sku: "SKU-1".to_string(),
+                name: "Kettle".to_string(),
+                weight: Some(1.25),
+                active: true,
+            },
+            Product {
+                id: 0,
+                sku: "SKU-2".to_string(),
+                name: "Mug".to_string(),
+                weight: None,
+                active: false,
+            },
+        ])
+        .unwrap();
+
+        let loaded: Vec<Product> = eng.select_entities().unwrap();
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, 1);
+        assert_eq!(loaded[0].sku, "SKU-1");
+        assert_eq!(loaded[0].weight, Some(1.25));
+        assert!(loaded[0].active);
+        assert_eq!(loaded[1].id, 2);
+        assert_eq!(loaded[1].weight, None);
+        assert!(!loaded[1].active);
     }
 }

@@ -107,8 +107,6 @@ pub struct Row {
     pub element: String,
     pub attrs: Vec<(String, String)>,
     pub fields: Vec<(String, FieldValue)>,
-    /// Raw scalar text per field name, retained for index verification.
-    raw_fields: HashMap<String, Option<String>>,
 }
 
 /// Metadata for one `.xpag` page as recorded in a table's `.xtab` file.
@@ -206,13 +204,14 @@ impl Database {
             page_metas: Vec<PageMeta>,
             manifest: Option<TableColumnTypes>,
             rows: Vec<RawRow>,
+            code_to_index: HashMap<String, usize>,
         }
 
-        let mut raw_tables: BTreeMap<String, RawTable> = BTreeMap::new();
-        let mut code_index: HashMap<String, (String, usize)> = HashMap::new();
+        let mut raw_tables: Vec<(String, RawTable)> = Vec::new();
 
         for tf in files.iter().filter(|f| f.ends_with(".xtab")) {
             let table_name = tf.strip_suffix(".xtab").unwrap().to_string();
+
             let t_raw = storage.read_file(tf)?;
             let t_plain = unwrapper.unwrap(&t_raw)?;
             let (_, t_root_opt) = parse_doc(&t_plain)?;
@@ -225,14 +224,24 @@ impl Database {
                 XodError::InvalidDatabase(format!("table {tf} missing <Pages>"))
             })?;
 
-            let mut rows = Vec::new();
             let mut page_metas = Vec::with_capacity(pages_elm.children.len());
-            let page_count = pages_elm.children.len();
+            let mut estimated_rows = 0usize;
             for page in &pages_elm.children {
-                let page_file = page.attr("file").ok_or_else(|| {
-                    XodError::InvalidDatabase(format!("table {tf} has <Page> without file attr"))
-                })?;
-                page_metas.push(parse_page_meta(page));
+                let pm = parse_page_meta(page);
+                estimated_rows += pm.count.unwrap_or(0);
+                page_metas.push(pm);
+            }
+            let page_count = page_metas.len();
+            let mut rows = Vec::with_capacity(estimated_rows);
+            let mut code_to_index = HashMap::with_capacity(estimated_rows);
+
+            for pm in &page_metas {
+                if pm.file.is_empty() {
+                    return Err(XodError::InvalidDatabase(format!(
+                        "table {tf} has <Page> without file attr"
+                    )));
+                }
+                let page_file = pm.file.as_str();
                 let page_code = page_file.strip_suffix(".xpag").unwrap_or(page_file);
                 let p_raw = storage.read_file(page_file)?;
                 let p_plain = unwrapper.unwrap(&p_raw)?;
@@ -240,89 +249,99 @@ impl Database {
                 let p_root = p_root_opt.ok_or_else(|| {
                     XodError::InvalidDatabase(format!("empty page document: {page_file}"))
                 })?;
-                let rows_elm = p_root.child("Rows").ok_or_else(|| {
-                    XodError::InvalidDatabase(format!("page {page_file} missing <Rows>"))
-                })?;
-                for row_elm in &rows_elm.children {
+                let rows_elm = p_root
+                    .children
+                    .into_iter()
+                    .find(|c| c.name == "Rows")
+                    .ok_or_else(|| {
+                        XodError::InvalidDatabase(format!("page {page_file} missing <Rows>"))
+                    })?;
+                for row_elm in rows_elm.children {
                     let row_code = row_elm.attr("code").unwrap_or("");
-                    let entity = row_elm.children.first().ok_or_else(|| {
+                    let mut full_code = String::with_capacity(page_code.len() + 1 + row_code.len());
+                    full_code.push_str(page_code);
+                    full_code.push('.');
+                    full_code.push_str(row_code);
+                    let mut entity_iter = row_elm.children.into_iter();
+                    let entity = entity_iter.next().ok_or_else(|| {
                         XodError::InvalidDatabase(format!(
-                            "row {page_code}.{row_code} in {page_file} has no entity element"
+                            "row {full_code} in {page_file} has no entity element"
                         ))
                     })?;
-                    let full_code = format!("{page_code}.{row_code}");
                     let idx = rows.len();
-                    code_index.insert(full_code.clone(), (table_name.clone(), idx));
+                    code_to_index.insert(full_code.clone(), idx);
                     rows.push(RawRow {
                         code: full_code,
-                        element: entity.name.clone(),
-                        attrs: entity.attrs.clone(),
-                        field_elements: entity.children.clone(),
+                        element: entity.name,
+                        attrs: entity.attrs,
+                        field_elements: entity.children,
                     });
                 }
             }
 
-            raw_tables.insert(
+            raw_tables.push((
                 table_name,
                 RawTable {
                     pages: page_count,
                     page_metas,
                     manifest,
                     rows,
+                    code_to_index,
                 },
-            );
+            ));
         }
 
-        // Phase 2: decode all fields, decrypting properties and resolving references.
+        // Phase 2: decode all fields, decrypting properties and resolving references (by move, zero clones).
+        // Separate per-table `code_to_index` maps first so ref resolution borrows them while rows are moved.
+        let mut table_code_maps: Vec<(String, HashMap<String, usize>)> =
+            Vec::with_capacity(raw_tables.len());
+        let mut raw_rows_list = Vec::with_capacity(raw_tables.len());
+        for (tname, rt) in raw_tables {
+            table_code_maps.push((tname.clone(), rt.code_to_index));
+            raw_rows_list.push((tname, rt.pages, rt.page_metas, rt.manifest, rt.rows));
+        }
+
         let mut tables = BTreeMap::new();
         let mut secrets = Vec::new();
-
         let allow_locked = options.allow_locked_properties;
         let has_secret = options.password.is_some() || options.application_key.is_some();
 
-        for (table_name, rt) in raw_tables {
-            let mut decoded_rows = Vec::with_capacity(rt.rows.len());
-            for rr in rt.rows {
+        let mut decoded_all = Vec::with_capacity(raw_rows_list.len());
+        for (table_name, pages, page_metas, manifest, raw_rows) in raw_rows_list {
+            let mut decoded_rows = Vec::with_capacity(raw_rows.len());
+            for rr in raw_rows {
                 let mut fields = Vec::with_capacity(rr.field_elements.len());
-                let mut raw_fields = HashMap::with_capacity(rr.field_elements.len());
                 for f in rr.field_elements {
-                    let raw_scalar = if f.attr("nil") == Some("true") {
-                        None
-                    } else {
-                        Some(f.text.clone().unwrap_or_default())
-                    };
-                    raw_fields.insert(f.name.clone(), raw_scalar);
-
-                    let val = decode_field(
-                        &f,
-                        &code_index,
+                    let (fname, val) = decode_field_owned(
+                        f,
+                        &table_code_maps,
                         &decrypter,
                         &mut secrets,
                         allow_locked,
                         has_secret,
                     )?;
-                    fields.push((f.name, val));
+                    fields.push((fname, val));
                 }
                 decoded_rows.push(Row {
                     code: rr.code,
                     element: rr.element,
                     attrs: rr.attrs,
                     fields,
-                    raw_fields,
                 });
             }
-            let mut code_to_index = HashMap::with_capacity(decoded_rows.len());
-            for (idx, r) in decoded_rows.iter().enumerate() {
-                code_to_index.insert(r.code.clone(), idx);
-            }
+            decoded_all.push((table_name, pages, page_metas, manifest, decoded_rows));
+        }
+        for ((table_name, pages, page_metas, manifest, decoded_rows), (_, code_to_index)) in
+            decoded_all.into_iter().zip(table_code_maps.into_iter())
+        {
             tables.insert(
                 table_name.clone(),
                 Table {
                     name: table_name,
-                    pages: rt.pages,
-                    page_metas: rt.page_metas,
+                    pages,
+                    page_metas,
                     rows: decoded_rows,
-                    manifest: rt.manifest,
+                    manifest,
                     code_to_index,
                 },
             );
@@ -437,9 +456,15 @@ impl Database {
                 let mut want: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
                 if let Some(table) = table {
                     for row in &table.rows {
-                        let raw_val: Option<&str> = if let Some(field_opt) = row.raw_fields.get(prop)
+                        let raw_val: Option<&str> = if let Some((_, fv)) =
+                            row.fields.iter().find(|(k, _)| k == prop)
                         {
-                            field_opt.as_deref()
+                            match fv {
+                                FieldValue::Null | FieldValue::Locked => None,
+                                FieldValue::Scalar(s) | FieldValue::Cdata(s) => Some(s.as_str()),
+                                FieldValue::Encrypted { decrypted } => Some(decrypted.as_str()),
+                                _ => Some(""),
+                            }
                         } else {
                             row.attrs
                                 .iter()
@@ -553,105 +578,152 @@ fn is_db_root_file(name: &str) -> bool {
 fn resolve_ref(
     code: &str,
     keys: Vec<(String, String)>,
-    code_index: &HashMap<String, (String, usize)>,
+    table_code_maps: &[(String, HashMap<String, usize>)],
 ) -> Result<RowRef> {
-    let Some((table, row_index)) = code_index.get(code) else {
-        return Err(XodError::DanglingReference(code.to_string()));
-    };
-    Ok(RowRef {
-        table: table.clone(),
-        row_index: *row_index,
-        keys,
-    })
+    for (table, map) in table_code_maps {
+        if let Some(&row_index) = map.get(code) {
+            return Ok(RowRef {
+                table: table.clone(),
+                row_index,
+                keys,
+            });
+        }
+    }
+    Err(XodError::DanglingReference(code.to_string()))
 }
 
-fn decode_field(
-    f: &Element,
-    code_index: &HashMap<String, (String, usize)>,
+fn decode_field_owned(
+    f: Element,
+    table_code_maps: &[(String, HashMap<String, usize>)],
     decrypter: &PropertyDecrypter,
     secrets: &mut Vec<String>,
     allow_locked: bool,
     has_secret: bool,
-) -> Result<FieldValue> {
-    if let Some(ref_type) = f.attr("refType") {
+) -> Result<(String, FieldValue)> {
+    // Fast path: plain scalar element with no attributes (the overwhelming majority of fields!)
+    if f.attrs.is_empty() {
+        let text = f.text.unwrap_or_default();
+        if f.cdata {
+            return Ok((f.name, FieldValue::Cdata(text)));
+        }
+        if text.starts_with("enc:aes256") {
+            if allow_locked {
+                if !has_secret {
+                    return Ok((f.name, FieldValue::Locked));
+                }
+                return match decrypter.decrypt(&text) {
+                    Ok(decrypted) => {
+                        secrets.push(decrypted.clone());
+                        Ok((f.name, FieldValue::Encrypted { decrypted }))
+                    }
+                    Err(_) => Ok((f.name, FieldValue::Locked)),
+                };
+            }
+            let decrypted = decrypter.decrypt(&text)?;
+            secrets.push(decrypted.clone());
+            return Ok((f.name, FieldValue::Encrypted { decrypted }));
+        }
+        return Ok((f.name, FieldValue::Scalar(text)));
+    }
+
+    if let Some(ref_type) = f.attr("refType").map(str::to_string) {
         if f.attr("collType").is_some() {
             let mut targets = Vec::with_capacity(f.children.len());
-            for child in &f.children {
+            for child in f.children {
                 let code = child.text.as_deref().unwrap_or("");
-                targets.push(resolve_ref(code, child.attrs.clone(), code_index)?);
+                targets.push(resolve_ref(code, child.attrs, table_code_maps)?);
             }
-            return Ok(FieldValue::MultiRef {
-                ref_type: ref_type.to_string(),
-                targets,
-            });
+            return Ok((
+                f.name,
+                FieldValue::MultiRef { ref_type, targets },
+            ));
         }
+        let host_prop = f.attr("hostProp").map(str::to_string);
         let keys: Vec<(String, String)> = f
             .attrs
-            .iter()
+            .into_iter()
             .filter(|(k, _)| k != "refType" && k != "hostProp")
-            .cloned()
             .collect();
         let code = f.text.as_deref().unwrap_or("");
-        let target = resolve_ref(code, keys, code_index)?;
-        return Ok(FieldValue::SingleRef {
-            ref_type: ref_type.to_string(),
-            target,
-            host_prop: f.attr("hostProp").map(str::to_string),
-        });
+        let target = resolve_ref(code, keys, table_code_maps)?;
+        return Ok((
+            f.name,
+            FieldValue::SingleRef {
+                ref_type,
+                target,
+                host_prop,
+            },
+        ));
     }
 
     if let Some(coll_type) = f.attr("collType") {
-        let decode_item = |c: &Element| -> Option<String> {
-            if c.attr("nil") == Some("true") {
-                None
-            } else {
-                Some(c.text.clone().unwrap_or_default())
-            }
-        };
-        if coll_type == "dictionary" {
+        let is_dict = coll_type == "dictionary";
+        let comparer = f.attr("comparer").map(str::to_string);
+        let culture = f.attr("culture").map(str::to_string);
+        let options = f.attr("options").map(str::to_string);
+        if is_dict {
             let mut entries = Vec::with_capacity(f.children.len());
-            for c in &f.children {
+            for c in f.children {
+                let is_nil = c.attr("nil") == Some("true");
                 let key = c.attr("key").unwrap_or("").to_string();
-                entries.push((key, decode_item(c)));
+                let val = if is_nil {
+                    None
+                } else {
+                    Some(c.text.unwrap_or_default())
+                };
+                entries.push((key, val));
             }
-            return Ok(FieldValue::Map(MapValue {
-                entries,
-                comparer: f.attr("comparer").map(str::to_string),
-                culture: f.attr("culture").map(str::to_string),
-                options: f.attr("options").map(str::to_string),
-            }));
+            return Ok((
+                f.name,
+                FieldValue::Map(MapValue {
+                    entries,
+                    comparer,
+                    culture,
+                    options,
+                }),
+            ));
         }
-        let items = f.children.iter().map(decode_item).collect();
-        return Ok(FieldValue::List(items));
+        let items = f
+            .children
+            .into_iter()
+            .map(|c| {
+                if c.attr("nil") == Some("true") {
+                    None
+                } else {
+                    Some(c.text.unwrap_or_default())
+                }
+            })
+            .collect();
+        return Ok((f.name, FieldValue::List(items)));
     }
 
     if f.attr("nil") == Some("true") {
-        return Ok(FieldValue::Null);
+        return Ok((f.name, FieldValue::Null));
     }
 
-    let text = f.text.clone().unwrap_or_default();
+    let text = f.text.unwrap_or_default();
     if f.cdata {
-        return Ok(FieldValue::Cdata(text));
+        return Ok((f.name, FieldValue::Cdata(text)));
     }
     if text.starts_with("enc:aes256") {
         if allow_locked {
             if !has_secret {
-                return Ok(FieldValue::Locked);
+                return Ok((f.name, FieldValue::Locked));
             }
             return match decrypter.decrypt(&text) {
                 Ok(decrypted) => {
                     secrets.push(decrypted.clone());
-                    Ok(FieldValue::Encrypted { decrypted })
+                    Ok((f.name, FieldValue::Encrypted { decrypted }))
                 }
-                Err(_) => Ok(FieldValue::Locked),
+                Err(_) => Ok((f.name, FieldValue::Locked)),
             };
         }
         let decrypted = decrypter.decrypt(&text)?;
         secrets.push(decrypted.clone());
-        return Ok(FieldValue::Encrypted { decrypted });
+        return Ok((f.name, FieldValue::Encrypted { decrypted }));
     }
 
-    Ok(FieldValue::Scalar(text))
+    Ok((f.name, FieldValue::Scalar(text)))
 }
 
 fn canonical_scalar(col_type: Option<&ColumnType>, value: &str) -> String {
