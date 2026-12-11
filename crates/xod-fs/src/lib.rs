@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, OpenOptions as FsOpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use xod_core::{
@@ -6,15 +7,27 @@ use xod_core::{
     XodError, ZipStorage,
 };
 
-/// Local filesystem [`StorageBackend`] rooted at a XOD database directory.
+/// Local filesystem [`StorageBackend`] & [`WritableStorage`] rooted at a XOD database directory.
+///
+/// Writes use atomic `.tmp` + `sync_all()` + rename so partial writes never corrupt existing files.
 #[derive(Debug, Clone)]
 pub struct FsStorage {
     root: PathBuf,
+    sync_on_write: bool,
 }
 
 impl FsStorage {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            sync_on_write: false,
+        }
+    }
+
+    /// Enables `File::sync_all()` on every write and append for crash durability.
+    pub fn with_sync(mut self, sync: bool) -> Self {
+        self.sync_on_write = sync;
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -24,6 +37,9 @@ impl FsStorage {
 
 impl StorageBackend for FsStorage {
     fn list_files(&self) -> Result<Vec<String>> {
+        if !self.root.exists() {
+            return Ok(Vec::new());
+        }
         let entries = fs::read_dir(&self.root).map_err(|e| XodError::Storage {
             file: self.root.display().to_string(),
             message: e.to_string(),
@@ -66,16 +82,134 @@ impl WritableStorage for FsStorage {
         })?;
         let final_path = self.root.join(name);
         let tmp_path = self.root.join(format!("{name}.tmp"));
-        fs::write(&tmp_path, bytes).map_err(|e| XodError::Storage {
-            file: name.to_string(),
-            message: format!("failed writing temp file: {e}"),
-        })?;
+        {
+            let mut f = fs::File::create(&tmp_path).map_err(|e| XodError::Storage {
+                file: name.to_string(),
+                message: format!("failed creating temp file: {e}"),
+            })?;
+            f.write_all(bytes).map_err(|e| XodError::Storage {
+                file: name.to_string(),
+                message: format!("failed writing temp file: {e}"),
+            })?;
+            if self.sync_on_write {
+                f.sync_all().map_err(|e| XodError::Storage {
+                    file: name.to_string(),
+                    message: format!("failed syncing temp file: {e}"),
+                })?;
+            }
+        }
         fs::rename(&tmp_path, &final_path).map_err(|e| XodError::Storage {
             file: name.to_string(),
             message: format!("failed renaming temp file: {e}"),
         })?;
         Ok(())
     }
+
+    fn append_file(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        fs::create_dir_all(&self.root).map_err(|e| XodError::Storage {
+            file: self.root.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let path = self.root.join(name);
+        let mut f = FsOpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| XodError::Storage {
+                file: name.to_string(),
+                message: format!("failed opening file for append: {e}"),
+            })?;
+        f.write_all(bytes).map_err(|e| XodError::Storage {
+            file: name.to_string(),
+            message: format!("failed appending to file: {e}"),
+        })?;
+        if self.sync_on_write {
+            f.sync_all().map_err(|e| XodError::Storage {
+                file: name.to_string(),
+                message: format!("failed syncing appended file: {e}"),
+            })?;
+        }
+        Ok(())
+    }
+
+    fn remove_file(&mut self, name: &str) -> Result<()> {
+        let path = self.root.join(name);
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| XodError::Storage {
+                file: name.to_string(),
+                message: format!("failed removing file: {e}"),
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// Exclusive cross-process advisory lock over a XOD database directory (`xod.lock`).
+///
+/// Acquires the lock atomically using `create_new(true)` and releases it automatically on drop.
+#[derive(Debug)]
+pub struct FsLock {
+    lock_path: PathBuf,
+}
+
+impl FsLock {
+    /// Attempts to acquire an exclusive lock on `dir`. Fails immediately if already locked.
+    pub fn acquire(dir: impl AsRef<Path>) -> Result<Self> {
+        let dir = dir.as_ref();
+        fs::create_dir_all(dir).map_err(|e| XodError::Storage {
+            file: dir.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let lock_path = dir.join("xod.lock");
+        let mut f = FsOpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(|e| XodError::Storage {
+                file: lock_path.display().to_string(),
+                message: format!("database is locked by another writer ({e})"),
+            })?;
+        let _ = writeln!(f, "pid={}", std::process::id());
+        Ok(Self { lock_path })
+    }
+}
+
+impl Drop for FsLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.lock_path);
+    }
+}
+
+/// Copies all XOD database files from `src_dir` into `dst_dir` (refusing if a journal is present).
+pub fn backup_dir(src_dir: impl AsRef<Path>, dst_dir: impl AsRef<Path>) -> Result<usize> {
+    let src = FsStorage::new(src_dir.as_ref());
+    if src.exists("transaction.xwal") || src.list_files()?.iter().any(|f| f.ends_with(".xpwlog")) {
+        return Err(XodError::RecoveryRequired(
+            "cannot back up database while a journal or password log is present".to_string(),
+        ));
+    }
+    let mut dst = FsStorage::new(dst_dir.as_ref()).with_sync(true);
+    let mut count = 0usize;
+    for name in src.list_files()? {
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(".xod")
+            || lower.ends_with(".xodj")
+            || lower.ends_with(".xodb")
+            || lower.ends_with(".xtab")
+            || lower.ends_with(".xpag")
+            || lower.ends_with(".xidx")
+        {
+            let data = src.read_file(&name)?;
+            dst.write_file(&name, &data)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+/// Restores a backup directory into `dst_dir`.
+pub fn restore_dir(backup: impl AsRef<Path>, dst_dir: impl AsRef<Path>) -> Result<usize> {
+    backup_dir(backup, dst_dir)
 }
 
 /// Opens a XOD database from a local directory.

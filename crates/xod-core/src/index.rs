@@ -278,6 +278,59 @@ pub fn write_index_v2(
     out
 }
 
+/// One incremental mutation record for an `XIDX2` delta log (PLAN-046 section 8.1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexDeltaOp {
+    /// op = 1: add `(prop, normalized_key, row_code)`.
+    Add {
+        prop: String,
+        key: String,
+        code: String,
+    },
+    /// op = 2: remove `(prop, normalized_key, row_code)`.
+    Remove {
+        prop: String,
+        key: String,
+        code: String,
+    },
+    /// op = 2 with empty prop: remove `row_code` from every bucket in the table index.
+    RemoveAllForCode { code: String },
+}
+
+/// Encodes incremental delta records followed by a closing op-3 end-of-flush record,
+/// suitable for appending directly onto an existing `XIDX2` (`marker = -5`) index file.
+pub fn encode_index_delta(ops: &[IndexDeltaOp]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(ops.len() * 32 + 4);
+    for op in ops {
+        match op {
+            IndexDeltaOp::Add { prop, key, code } => {
+                out.push(1u8);
+                write_leb128_str(&mut out, prop);
+                write_leb128_str(&mut out, key);
+                write_leb128_str(&mut out, code);
+            }
+            IndexDeltaOp::Remove { prop, key, code } => {
+                out.push(2u8);
+                write_leb128_str(&mut out, prop);
+                write_leb128_str(&mut out, key);
+                write_leb128_str(&mut out, code);
+            }
+            IndexDeltaOp::RemoveAllForCode { code } => {
+                out.push(2u8);
+                write_leb128_str(&mut out, "");
+                write_leb128_str(&mut out, "");
+                write_leb128_str(&mut out, code);
+            }
+        }
+    }
+    // Closing end-of-flush record (op = 3)
+    out.push(3u8);
+    write_leb128_str(&mut out, "");
+    write_leb128_str(&mut out, "");
+    write_leb128_str(&mut out, "");
+    out
+}
+
 /// Normalizes a scalar property value into its index key (PLAN-046 section 8.3).
 pub fn norm_key(col_type: &ColumnType, text: Option<&str>, version: u8) -> Result<Option<String>> {
     let Some(text) = text else {

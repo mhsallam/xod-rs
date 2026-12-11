@@ -11,4 +11,5 @@ description = "Local filesystem StorageBackend for xod-core"
 xod-core = { workspace = true, features = ["write"] }
 
 [dev-dependencies]
+base64.workspace = true
 serde_json.workspace = true

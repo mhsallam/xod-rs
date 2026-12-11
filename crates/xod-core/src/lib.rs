@@ -3,6 +3,8 @@ pub mod codec;
 pub mod crypto;
 pub mod database;
 pub mod dom;
+#[cfg(feature = "write")]
+pub mod engine;
 pub mod error;
 pub mod index;
 pub mod lazy;
@@ -16,14 +18,23 @@ pub use archive::{pack_xodx, unpack_xodx, ZipStorage};
 #[cfg(feature = "write")]
 pub use codec::write_doc;
 pub use codec::Encoding;
-pub use crypto::encrypt_file_xodenc2;
+pub use crypto::{
+    encrypt_file_xodenc2, encrypt_property_aes256k, hash_property, wrap_property_key, CryptoHash,
+};
 pub use database::{
     Database, DatabaseStats, FieldValue, MapValue, OpenOptions, PageMeta, Row, RowRef, Table,
     TableStats, VerificationReport,
 };
 pub use dom::Element;
+#[cfg(feature = "write")]
+pub use engine::{
+    recover_storage, CascadeRule, ColumnSpec, CryptoSpec, DurabilityMode, EngineOptions,
+    RecoveryReport, TableSpec, XodEngine,
+};
 pub use error::{Result, XodError};
-pub use index::{norm_key, read_index, write_index_v2, IndexForm, TableIndex};
+pub use index::{
+    encode_index_delta, norm_key, read_index, write_index_v2, IndexDeltaOp, IndexForm, TableIndex,
+};
 pub use lazy::LazyDatabase;
 pub use schema::{
     parse_column_types_json, parse_schema_manifest, ColumnType, DatabaseColumnTypes,

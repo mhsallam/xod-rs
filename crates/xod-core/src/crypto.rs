@@ -6,8 +6,10 @@ use aes_gcm::{
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use hmac::Hmac;
+use md5::Md5;
 use pbkdf2::pbkdf2;
-use sha2::{Digest, Sha256};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha512};
 
 use crate::dom::Element;
 use crate::error::{Result, XodError};
@@ -79,6 +81,74 @@ pub fn encrypt_file_xodenc2(
     out.extend_from_slice(tag.as_slice());
     out.extend_from_slice(&ct);
     Ok(out)
+}
+
+/// Hash algorithms supported by XOD's `[Crypto(...)]` attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CryptoHash {
+    Md5,
+    Sha1,
+    Sha256,
+    Sha512,
+}
+
+/// Computes lowercase hex hash matching XOD's `[Crypto]` hash properties.
+pub fn hash_property(plain: &str, method: CryptoHash) -> String {
+    let hex = |bytes: &[u8]| -> String {
+        let mut s = String::with_capacity(bytes.len() * 2);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    };
+    match method {
+        CryptoHash::Md5 => hex(&Md5::digest(plain.as_bytes())),
+        CryptoHash::Sha1 => hex(&Sha1::digest(plain.as_bytes())),
+        CryptoHash::Sha256 => hex(&Sha256::digest(plain.as_bytes())),
+        CryptoHash::Sha512 => hex(&Sha512::digest(plain.as_bytes())),
+    }
+}
+
+/// Wraps a 32-byte database `PropertyKey` using PBKDF2-SHA256 + AES-256-GCM (`XOD property key v1` AAD),
+/// returning `(salt_base64, wrapped_payload_base64)` ready for `<PropertyKey>`.
+pub fn wrap_property_key(
+    data_key: &[u8; 32],
+    secret: &str,
+    salt: [u8; 16],
+    nonce: [u8; 12],
+) -> Result<(String, String)> {
+    let kek = derive_pbkdf2_sha256(secret, &salt);
+    let cipher = Aes256Gcm::new_from_slice(&kek)
+        .map_err(|_| XodError::Crypto("invalid KEK length".to_string()))?;
+    let mut ct = data_key.to_vec();
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), PROP_KEY_AAD, &mut ct)
+        .map_err(|_| XodError::Crypto("PropertyKey wrap failed".to_string()))?;
+    let mut payload = Vec::with_capacity(12 + 16 + ct.len());
+    payload.extend_from_slice(&nonce);
+    payload.extend_from_slice(tag.as_slice());
+    payload.extend_from_slice(&ct);
+    Ok((BASE64.encode(salt), BASE64.encode(payload)))
+}
+
+/// Encrypts a scalar property string as `enc:aes256k:<base64(nonce|tag|ct)>` (PLAN-046 section 7.6).
+pub fn encrypt_property_aes256k(
+    plain: &str,
+    data_key: &[u8; 32],
+    nonce: [u8; 12],
+) -> Result<String> {
+    let cipher = Aes256Gcm::new_from_slice(data_key)
+        .map_err(|_| XodError::Crypto("invalid data key length".to_string()))?;
+    let mut ct = plain.as_bytes().to_vec();
+    let tag = cipher
+        .encrypt_in_place_detached(Nonce::from_slice(&nonce), &[], &mut ct)
+        .map_err(|_| XodError::Crypto("property encryption failed".to_string()))?;
+    let mut payload = Vec::with_capacity(12 + 16 + ct.len());
+    payload.extend_from_slice(&nonce);
+    payload.extend_from_slice(tag.as_slice());
+    payload.extend_from_slice(&ct);
+    Ok(format!("enc:aes256k:{}", BASE64.encode(payload)))
 }
 
 /// Unwraps `XODENC2\0` whole-file encryption envelopes (PLAN-046 section 3.2).

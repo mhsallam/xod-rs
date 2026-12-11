@@ -22,6 +22,12 @@ pub trait StorageBackend {
 pub trait WritableStorage {
     /// Atomically writes `bytes` to `name` inside the database root.
     fn write_file(&mut self, name: &str, bytes: &[u8]) -> Result<()>;
+
+    /// Appends `bytes` to an existing file (creating it if absent), used for incremental `XIDX2` delta logs.
+    fn append_file(&mut self, name: &str, bytes: &[u8]) -> Result<()>;
+
+    /// Removes `name` if it exists (no error if already absent).
+    fn remove_file(&mut self, name: &str) -> Result<()>;
 }
 
 /// In-memory [`StorageBackend`] backed by a map of filename -> bytes.
@@ -73,6 +79,19 @@ impl StorageBackend for MemoryStorage {
 impl WritableStorage for MemoryStorage {
     fn write_file(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
         self.files.insert(name.to_string(), bytes.to_vec());
+        Ok(())
+    }
+
+    fn append_file(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
+        self.files
+            .entry(name.to_string())
+            .or_default()
+            .extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn remove_file(&mut self, name: &str) -> Result<()> {
+        self.files.remove(name);
         Ok(())
     }
 }
