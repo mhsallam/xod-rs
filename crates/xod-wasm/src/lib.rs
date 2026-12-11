@@ -2,12 +2,12 @@ use std::collections::BTreeMap;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use wasm_bindgen::prelude::*;
-use xod_core::{Database, MemoryStorage, OpenOptions};
+use xod_core::{Database, MemoryStorage, OpenOptions, ZipStorage};
 
 /// Browser-callable wrapper around [`xod_core::Database`].
 ///
-/// Databases are loaded from an in-memory file bundle (`{ "file.xod": "<base64>", ... }`),
-/// which decouples the WASM core from filesystem APIs and works in any browser or worker.
+/// Databases can be loaded directly from a packed `.xodx` archive (`Uint8Array`)
+/// or from a JSON map of `{ filename: base64 }`.
 #[wasm_bindgen]
 pub struct WasmDatabase {
     db: Database,
@@ -15,6 +15,26 @@ pub struct WasmDatabase {
 
 #[wasm_bindgen]
 impl WasmDatabase {
+    /// Opens a XOD database from raw `.xodx` archive bytes (`Uint8Array` in JS).
+    pub fn open_xodx(
+        bytes: &[u8],
+        password: Option<String>,
+        application_key: Option<String>,
+    ) -> Result<WasmDatabase, JsValue> {
+        let storage =
+            ZipStorage::from_bytes(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        let db = Database::open(
+            &storage,
+            OpenOptions {
+                password: password.as_deref(),
+                application_key: application_key.as_deref(),
+                allow_locked_properties: true,
+            },
+        )
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        Ok(WasmDatabase { db })
+    }
+
     /// Opens a XOD database from a JSON object mapping filenames to base64-encoded file bytes.
     #[wasm_bindgen(constructor)]
     pub fn open_from_base64_bundle(

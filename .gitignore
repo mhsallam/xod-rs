@@ -2,4 +2,6 @@
 **/*.rs.bk
 Cargo.lock
 pkg/
+examples/browser/pkg/
+examples/browser/*.xodx
 .DS_Store

@@ -3,16 +3,18 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use xod_core::OpenOptions;
-use xod_fs::open_dir;
+use xod_fs::{open_path, pack_dir_to_xodx, unpack_xodx_to_dir};
 
 fn usage() {
-    eprintln!("xod-rs — inspect, verify, and query XOD databases");
+    eprintln!("xod-rs — inspect, verify, query, and pack XOD databases");
     eprintln!();
     eprintln!("Usage:");
-    eprintln!("  xod-rs stats  <dir> [--password <pw>] [--app-key <key>]");
-    eprintln!("  xod-rs verify <dir> [--password <pw>] [--app-key <key>]");
-    eprintln!("  xod-rs dump   <dir> [--password <pw>] [--app-key <key>]");
-    eprintln!("  xod-rs query  <dir> <sql> [--password <pw>] [--app-key <key>]");
+    eprintln!("  xod-rs stats  <dir|file.xodx> [--password <pw>] [--app-key <key>]");
+    eprintln!("  xod-rs verify <dir|file.xodx> [--password <pw>] [--app-key <key>]");
+    eprintln!("  xod-rs dump   <dir|file.xodx> [--password <pw>] [--app-key <key>]");
+    eprintln!("  xod-rs query  <dir|file.xodx> <sql> [--password <pw>] [--app-key <key>]");
+    eprintln!("  xod-rs pack   <dir> <out.xodx>");
+    eprintln!("  xod-rs unpack <in.xodx> <out-dir>");
 }
 
 fn main() -> ExitCode {
@@ -23,7 +25,42 @@ fn main() -> ExitCode {
     }
 
     let cmd = args[0].as_str();
-    let dir = PathBuf::from(&args[1]);
+
+    if cmd == "pack" {
+        if args.len() != 3 {
+            usage();
+            return ExitCode::from(2);
+        }
+        return match pack_dir_to_xodx(&args[1], &args[2]) {
+            Ok(bytes) => {
+                println!("packed {} ({bytes} bytes)", args[2]);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if cmd == "unpack" {
+        if args.len() != 3 {
+            usage();
+            return ExitCode::from(2);
+        }
+        return match unpack_xodx_to_dir(&args[1], &args[2]) {
+            Ok(count) => {
+                println!("unpacked {count} files to {}", args[2]);
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let target = PathBuf::from(&args[1]);
     let mut sql_arg: Option<String> = None;
     let mut password: Option<String> = None;
     let mut app_key: Option<String> = None;
@@ -66,8 +103,8 @@ fn main() -> ExitCode {
         i += 1;
     }
 
-    let db = match open_dir(
-        &dir,
+    let db = match open_path(
+        &target,
         OpenOptions {
             password: password.as_deref(),
             application_key: app_key.as_deref(),

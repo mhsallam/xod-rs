@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use xod_core::{Database, OpenOptions, Result, StorageBackend, XodError};
+use xod_core::{
+    pack_xodx, unpack_xodx, Database, OpenOptions, Result, StorageBackend, XodError, ZipStorage,
+};
 
 /// Local filesystem [`StorageBackend`] rooted at a XOD database directory.
 #[derive(Debug, Clone)]
@@ -55,8 +57,76 @@ impl StorageBackend for FsStorage {
     }
 }
 
-/// Convenience helper: opens a XOD database directly from a filesystem folder.
+/// Opens a XOD database from a local directory.
 pub fn open_dir(root: impl AsRef<Path>, options: OpenOptions<'_>) -> Result<Database> {
     let storage = FsStorage::new(root.as_ref());
     Database::open(&storage, options)
+}
+
+/// Opens a XOD database from a `.xodx` archive file on disk.
+pub fn open_xodx(path: impl AsRef<Path>, options: OpenOptions<'_>) -> Result<Database> {
+    let path = path.as_ref();
+    let bytes = fs::read(path).map_err(|e| XodError::Storage {
+        file: path.display().to_string(),
+        message: e.to_string(),
+    })?;
+    let storage = ZipStorage::from_bytes(&bytes)?;
+    Database::open(&storage, options)
+}
+
+/// Opens a XOD database from either a directory or a `.xodx` file.
+pub fn open_path(path: impl AsRef<Path>, options: OpenOptions<'_>) -> Result<Database> {
+    let path = path.as_ref();
+    if path.is_file() {
+        open_xodx(path, options)
+    } else {
+        open_dir(path, options)
+    }
+}
+
+/// Packs a database directory into a `.xodx` file on disk.
+pub fn pack_dir_to_xodx(dir: impl AsRef<Path>, out_file: impl AsRef<Path>) -> Result<usize> {
+    let storage = FsStorage::new(dir.as_ref());
+    let bytes = pack_xodx(&storage)?;
+    let out_file = out_file.as_ref();
+    if let Some(parent) = out_file.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| XodError::Storage {
+                file: parent.display().to_string(),
+                message: e.to_string(),
+            })?;
+        }
+    }
+    fs::write(out_file, &bytes).map_err(|e| XodError::Storage {
+        file: out_file.display().to_string(),
+        message: e.to_string(),
+    })?;
+    Ok(bytes.len())
+}
+
+/// Unpacks a `.xodx` file into a target directory on disk.
+pub fn unpack_xodx_to_dir(
+    xodx_file: impl AsRef<Path>,
+    out_dir: impl AsRef<Path>,
+) -> Result<usize> {
+    let xodx_file = xodx_file.as_ref();
+    let out_dir = out_dir.as_ref();
+    let bytes = fs::read(xodx_file).map_err(|e| XodError::Storage {
+        file: xodx_file.display().to_string(),
+        message: e.to_string(),
+    })?;
+    let mem = unpack_xodx(&bytes)?;
+    fs::create_dir_all(out_dir).map_err(|e| XodError::Storage {
+        file: out_dir.display().to_string(),
+        message: e.to_string(),
+    })?;
+    let files = mem.list_files()?;
+    for name in &files {
+        let data = mem.read_file(name)?;
+        fs::write(out_dir.join(name), data).map_err(|e| XodError::Storage {
+            file: name.clone(),
+            message: e.to_string(),
+        })?;
+    }
+    Ok(files.len())
 }

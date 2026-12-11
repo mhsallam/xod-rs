@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod codec;
 pub mod crypto;
 pub mod database;
@@ -7,6 +8,8 @@ pub mod index;
 pub mod schema;
 pub mod sql;
 pub mod storage;
+
+pub use archive::{pack_xodx, unpack_xodx, ZipStorage};
 
 pub use codec::Encoding;
 pub use database::{

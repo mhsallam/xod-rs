@@ -173,3 +173,32 @@ fn conformance_v1_2_5_fixture() {
         None,
     );
 }
+
+#[test]
+fn xodx_archive_roundtrip_matches_conformance() {
+    use xod_core::{pack_xodx, Database, ZipStorage};
+    use xod_fs::FsStorage;
+
+    let src = FsStorage::new(xod2_root().join("conformance/data/xml"));
+    let packed = pack_xodx(&src).expect("pack_xodx should succeed");
+    assert!(packed.len() > 100);
+
+    let zip_storage = ZipStorage::from_bytes(&packed).expect("ZipStorage::from_bytes should succeed");
+    let db = Database::open(
+        &zip_storage,
+        OpenOptions {
+            password: None,
+            application_key: Some(DATASET_KEY),
+            allow_locked_properties: false,
+        },
+    )
+    .expect("Database::open from .xodx should succeed");
+
+    let col_types = load_column_types("dataset");
+    assert_eq!(
+        db.to_conformance_json(Some(&col_types)),
+        load_expected_content("content.json")
+    );
+    let report = db.verify_indexes(Some(&col_types));
+    assert!(report.is_ok(), "index verification failed: {:?}", report.problems);
+}

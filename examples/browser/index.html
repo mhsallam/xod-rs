@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>XOD WASM Browser Demo</title>
+  <link rel="xod" name="shop" href="./shop.xodx" />
+  <style>
+    :root { color-scheme: light dark; font-family: system-ui, -apple-system, sans-serif; }
+    body { max-width: 960px; margin: 2rem auto; padding: 0 1rem; line-height: 1.5; }
+    textarea { width: 100%; font-family: ui-monospace, Consolas, monospace; font-size: 14px; padding: .6rem; }
+    button { padding: .45rem .9rem; margin: .25rem .25rem .25rem 0; cursor: pointer; }
+    table { border-collapse: collapse; width: 100%; margin-top: 1rem; font-size: 14px; }
+    th, td { border: 1px solid #8884; padding: .35rem .6rem; text-align: left; }
+    th { background: #8882; }
+    .meta { opacity: .75; font-size: 13px; margin-top: .5rem; }
+    .error { color: #d33; font-family: ui-monospace, monospace; }
+  </style>
+</head>
+<body>
+  <h1>XOD in the Browser (WASM)</h1>
+  <p>Loads <code>&lt;link rel="xod" name="shop" href="./shop.xodx"&gt;</code> and runs XOD SQL locally in WebAssembly.</p>
+
+  <div id="status" class="meta">Loading shop.xodx...</div>
+
+  <div style="margin-top: 1rem;">
+    <button data-q="SELECT c.Name, COUNT(o.Id) AS orders FROM Customer c LEFT JOIN c.Orders o GROUP BY c.Name ORDER BY orders DESC, c.Name">Orders per Customer</button>
+    <button data-q="SELECT l.Id, l.Order.Customer.Name AS customer, l.Product.Name AS product, l.Quantity FROM OrderLine l ORDER BY l.Id LIMIT 10">Order Lines (To-One Paths)</button>
+    <button data-q="SELECT Id, Name, Tags['segment'] AS segment, CARDINALITY(Labels) AS label_count FROM Customer ORDER BY Id">Maps &amp; Arrays</button>
+    <button data-q="SELECT Status, COUNT(*) AS n FROM &quot;Order&quot; GROUP BY Status ORDER BY Status">Order Status Breakdown</button>
+  </div>
+
+  <textarea id="sql" rows="4">SELECT c.Name, COUNT(o.Id) AS orders
+FROM Customer c
+LEFT JOIN c.Orders o
+GROUP BY c.Name
+ORDER BY orders DESC, c.Name</textarea>
+  <div><button id="run">Run SQL</button></div>
+
+  <div id="timing" class="meta"></div>
+  <div id="output"></div>
+
+  <script type="module">
+    import { open } from './xod-browser.js';
+
+    const statusEl = document.getElementById('status');
+    const sqlEl = document.getElementById('sql');
+    const timingEl = document.getElementById('timing');
+    const outEl = document.getElementById('output');
+
+    const t0 = performance.now();
+    const db = await open('shop');
+    const loadMs = (performance.now() - t0).toFixed(1);
+    const stats = db.stats();
+    statusEl.textContent = `Loaded shop.xodx in ${loadMs} ms — ${Object.keys(stats.tables).length} tables, ${stats.total_rows} rows, encoding: ${stats.encoding}`;
+
+    function renderResult(res, ms) {
+      timingEl.textContent = `${res.rows.length} rows in ${ms.toFixed(2)} ms`;
+      const tbl = document.createElement('table');
+      const thead = tbl.createTHead();
+      const hr = thead.insertRow();
+      for (const col of res.columns) {
+        const th = document.createElement('th');
+        th.textContent = `${col.name} (${col.type})`;
+        hr.appendChild(th);
+      }
+      const tbody = tbl.createTBody();
+      for (const row of res.rows) {
+        const tr = tbody.insertRow();
+        for (const cell of row) {
+          const td = tr.insertCell();
+          td.textContent = cell === null ? 'NULL' : typeof cell === 'object' ? JSON.stringify(cell) : String(cell);
+        }
+      }
+      outEl.replaceChildren(tbl);
+    }
+
+    function runQuery() {
+      try {
+        const q0 = performance.now();
+        const res = db.query(sqlEl.value);
+        renderResult(res, performance.now() - q0);
+      } catch (err) {
+        timingEl.textContent = '';
+        outEl.innerHTML = `<pre class="error"></pre>`;
+        outEl.firstChild.textContent = String(err);
+      }
+    }
+
+    document.getElementById('run').addEventListener('click', runQuery);
+    for (const btn of document.querySelectorAll('button[data-q]')) {
+      btn.addEventListener('click', () => {
+        sqlEl.value = btn.dataset.q;
+        runQuery();
+      });
+    }
+    runQuery();
+  </script>
+</body>
+</html>
