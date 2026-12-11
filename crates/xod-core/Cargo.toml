@@ -1,0 +1,19 @@
+[package]
+name = "xod-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Storage-abstracted, WASM-ready core reader for the XOD embedded database format"
+
+[dependencies]
+aes-gcm.workspace = true
+base64.workspace = true
+brotli-decompressor.workspace = true
+hmac.workspace = true
+pbkdf2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true

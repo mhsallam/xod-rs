@@ -1,0 +1,71 @@
+use std::collections::BTreeMap;
+
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use wasm_bindgen::prelude::*;
+use xod_core::{Database, MemoryStorage, OpenOptions};
+
+/// Browser-callable wrapper around [`xod_core::Database`].
+///
+/// Databases are loaded from an in-memory file bundle (`{ "file.xod": "<base64>", ... }`),
+/// which decouples the WASM core from filesystem APIs and works in any browser or worker.
+#[wasm_bindgen]
+pub struct WasmDatabase {
+    db: Database,
+}
+
+#[wasm_bindgen]
+impl WasmDatabase {
+    /// Opens a XOD database from a JSON object mapping filenames to base64-encoded file bytes.
+    #[wasm_bindgen(constructor)]
+    pub fn open_from_base64_bundle(
+        bundle_json: &str,
+        password: Option<String>,
+        application_key: Option<String>,
+    ) -> Result<WasmDatabase, JsValue> {
+        let files: BTreeMap<String, String> = serde_json::from_str(bundle_json)
+            .map_err(|e| JsValue::from_str(&format!("invalid bundle JSON: {e}")))?;
+
+        let mut storage = MemoryStorage::new();
+        for (name, b64) in files {
+            let bytes = BASE64
+                .decode(&b64)
+                .map_err(|e| JsValue::from_str(&format!("invalid base64 for {name}: {e}")))?;
+            storage.insert(name, bytes);
+        }
+
+        let db = Database::open(
+            &storage,
+            OpenOptions {
+                password: password.as_deref(),
+                application_key: application_key.as_deref(),
+            },
+        )
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+
+        Ok(WasmDatabase { db })
+    }
+
+    /// Returns database statistics as pretty JSON.
+    pub fn stats_json(&self) -> Result<String, JsValue> {
+        serde_json::to_string_pretty(&self.db.stats())
+            .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Returns the list of table names as a JSON array.
+    pub fn tables_json(&self) -> Result<String, JsValue> {
+        let names: Vec<&str> = self.db.tables.keys().map(String::as_str).collect();
+        serde_json::to_string(&names).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Returns the full database content as JSON.
+    pub fn content_json(&self) -> Result<String, JsValue> {
+        let content = self.db.to_conformance_json(None);
+        serde_json::to_string(&content).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+
+    /// Verifies all `.xidx` indexes against page rows using embedded `<Schema>` manifests.
+    pub fn verify_indexes_json(&self) -> Result<String, JsValue> {
+        let report = self.db.verify_indexes(None);
+        serde_json::to_string_pretty(&report).map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+}

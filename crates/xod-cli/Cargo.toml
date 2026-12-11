@@ -1,0 +1,17 @@
+[package]
+name = "xod-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Command-line inspector and conformance verifier for XOD databases"
+
+[[bin]]
+name = "xod-rs"
+path = "src/main.rs"
+
+[dependencies]
+serde_json.workspace = true
+xod-core.workspace = true
+xod-fs.workspace = true
