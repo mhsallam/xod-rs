@@ -619,26 +619,116 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
         Ok(())
     }
 
-    /// Registers a strongly-typed [`XodEntity`](crate::entity::XodEntity) table.
-    pub fn register_entity<T: crate::entity::XodEntity>(&mut self) -> Result<()> {
-        self.register_table(T::table_spec())
+    fn ensure_entity_registered<T: crate::entity::XodEntity>(&mut self) -> Result<()> {
+        if !self.state.tables.contains_key(T::table_name()) {
+            self.register_table(T::table_spec())?;
+        }
+        Ok(())
     }
 
-    /// Inserts a strongly-typed [`XodEntity`](crate::entity::XodEntity).
-    pub fn insert_entity<T: crate::entity::XodEntity>(&mut self, entity: &T) -> Result<String> {
-        self.insert(T::table_name(), entity.to_fields())
+    /// Inserts a strongly-typed [`XodEntity`](crate::entity::XodEntity), auto-registering its table on first use.
+    pub fn insert<T: crate::entity::XodEntity>(&mut self, entity: &T) -> Result<String> {
+        self.ensure_entity_registered::<T>()?;
+        self.insert_raw(T::table_name(), entity.to_fields())
     }
 
-    /// Atomically inserts a batch of strongly-typed entities.
-    pub fn insert_entities<T: crate::entity::XodEntity>(&mut self, items: &[T]) -> Result<Vec<String>> {
+    /// Atomically inserts a slice of strongly-typed entities, auto-registering the table on first use.
+    pub fn insert_range<T: crate::entity::XodEntity>(&mut self, items: &[T]) -> Result<Vec<String>> {
+        self.ensure_entity_registered::<T>()?;
         let rows = items.iter().map(T::to_fields).collect();
-        self.insert_batch(T::table_name(), rows)
+        self.insert_batch_raw(T::table_name(), rows)
+    }
+
+    /// Updates a strongly-typed entity matched by its primary key field.
+    pub fn update<T: crate::entity::XodEntity>(&mut self, entity: &T) -> Result<bool> {
+        self.ensure_entity_registered::<T>()?;
+        let spec = T::table_spec();
+        let key_col = spec.key_column().ok_or_else(|| {
+            XodError::InvalidDatabase(format!(
+                "entity '{}' has no [key] column for update",
+                T::table_name()
+            ))
+        })?;
+        let fields = entity.to_fields();
+        let key_val = fields
+            .get(&key_col.name)
+            .and_then(|v| v.as_deref())
+            .ok_or_else(|| {
+                XodError::InvalidDatabase(format!(
+                    "entity '{}' key column '{}' is null",
+                    T::table_name(),
+                    key_col.name
+                ))
+            })?
+            .to_string();
+        self.update_raw(T::table_name(), &key_val, fields)
+    }
+
+    /// Deletes a strongly-typed entity matched by its primary key field (with cascade rules).
+    pub fn delete<T: crate::entity::XodEntity>(&mut self, entity: &T) -> Result<usize> {
+        if !self.state.tables.contains_key(T::table_name()) {
+            return Ok(0);
+        }
+        let spec = T::table_spec();
+        let key_col = spec.key_column().ok_or_else(|| {
+            XodError::InvalidDatabase(format!(
+                "entity '{}' has no [key] column for delete",
+                T::table_name()
+            ))
+        })?;
+        let fields = entity.to_fields();
+        let key_val = fields
+            .get(&key_col.name)
+            .and_then(|v| v.as_deref())
+            .ok_or_else(|| {
+                XodError::InvalidDatabase(format!(
+                    "entity '{}' key column '{}' is null",
+                    T::table_name(),
+                    key_col.name
+                ))
+            })?
+            .to_string();
+        self.delete_raw(T::table_name(), &key_val)
     }
 
     /// Reads all rows of `T` as strongly-typed Rust structs.
-    pub fn select_entities<T: crate::entity::XodEntity>(&self) -> Result<Vec<T>> {
+    pub fn select<T: crate::entity::XodEntity>(&self) -> Result<Vec<T>> {
         let snap = self.open_snapshot()?;
-        snap.select_entities::<T>()
+        snap.select::<T>()
+    }
+
+    /// Filters rows of `T` with a Rust closure predicate (mirroring `.NET`'s `db.Query<T>(...)`).
+    pub fn query<T: crate::entity::XodEntity, F: FnMut(&T) -> bool>(
+        &self,
+        mut predicate: F,
+    ) -> Result<Vec<T>> {
+        Ok(self
+            .select::<T>()?
+            .into_iter()
+            .filter(|item| predicate(item))
+            .collect())
+    }
+
+    /// Returns the first row of `T` matching `predicate`, or `None`.
+    pub fn find<T: crate::entity::XodEntity, F: FnMut(&T) -> bool>(
+        &self,
+        mut predicate: F,
+    ) -> Result<Option<T>> {
+        for item in self.select::<T>()? {
+            if predicate(&item) {
+                return Ok(Some(item));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Counts all rows of `T` in memory without decoding pages.
+    pub fn count<T: crate::entity::XodEntity>(&self) -> usize {
+        self.state
+            .tables
+            .get(T::table_name())
+            .map(|t| t.pages.iter().map(|p| p.rows.len()).sum())
+            .unwrap_or(0)
     }
 
     /// Starts an explicit transaction. All changes stay buffered until [`commit`](Self::commit)
@@ -679,9 +769,9 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
         }
     }
 
-    /// Inserts one row into `table_name`, enforcing `[Required]`, `[UniqueKey]`, auto-numbering,
-    /// and `[Crypto]` hashing/AES-256 encryption. Returns the assigned row code (`"page.row"`).
-    pub fn insert(
+    /// Low-level untyped insert into `table_name`, enforcing `[Required]`, `[UniqueKey]`,
+    /// auto-numbering, and `[Crypto]` hashing/AES-256 encryption. Returns the assigned row code (`"page.row"`).
+    pub fn insert_raw(
         &mut self,
         table_name: &str,
         fields: BTreeMap<String, Option<String>>,
@@ -712,8 +802,8 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
         }
     }
 
-    /// Atomically inserts a batch of rows. If any row fails validation, none are kept.
-    pub fn insert_batch(
+    /// Low-level untyped atomic batch insert. If any row fails validation, none are kept.
+    pub fn insert_batch_raw(
         &mut self,
         table_name: &str,
         rows: Vec<BTreeMap<String, Option<String>>>,
@@ -910,9 +1000,9 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
         Ok(full_code)
     }
 
-    /// Updates a row identified by its primary key value (or row code `"page.row"`), applying
-    /// `[Required]`, `[UniqueKey]`, and `[Crypto]` rules and recording incremental `.xidx` deltas.
-    pub fn update(
+    /// Low-level untyped update of a row identified by its primary key value (or row code `"page.row"`),
+    /// applying `[Required]`, `[UniqueKey]`, and `[Crypto]` rules and recording incremental `.xidx` deltas.
+    pub fn update_raw(
         &mut self,
         table_name: &str,
         key_or_code: &str,
@@ -1054,9 +1144,8 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
         Ok(true)
     }
 
-    /// Deletes a row by primary key value (or row code) and cascades recursively through all
-    /// registered [`CascadeRule`]s (including self-referencing foreign keys). Returns total deleted rows.
-    pub fn delete(&mut self, table_name: &str, key_or_code: &str) -> Result<usize> {
+    /// Low-level untyped delete by primary key value (or row code) with recursive cascade rules.
+    pub fn delete_raw(&mut self, table_name: &str, key_or_code: &str) -> Result<usize> {
         let full_name = self.resolve_table_name(table_name)?;
         let Some((_, _, full_code)) = self.locate_row(&full_name, key_or_code) else {
             return Ok(0);
@@ -1064,8 +1153,8 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
         self.delete_codes(&full_name, vec![full_code])
     }
 
-    /// Deletes all rows in `table_name` matching `predicate`, cascading deletes recursively.
-    pub fn delete_where<F>(&mut self, table_name: &str, mut predicate: F) -> Result<usize>
+    /// Low-level untyped predicate delete across `table_name`, cascading deletes recursively.
+    pub fn delete_where_raw<F>(&mut self, table_name: &str, mut predicate: F) -> Result<usize>
     where
         F: FnMut(&Element) -> bool,
     {
@@ -1538,14 +1627,14 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
         Ok(())
     }
 
-    /// Executes a `PLAN-045` SQL query against the current committed database state.
-    pub fn query(&mut self, sql: &str) -> Result<std::result::Result<SqlResult, SqlError>> {
-        self.query_with_options(sql, QueryOptions::default())
+    /// Executes a XOD SQL `SELECT` query against the current database state (mirroring `.NET`'s `db.Sql(...)`).
+    pub fn sql(&self, sql: &str) -> Result<std::result::Result<SqlResult, SqlError>> {
+        self.sql_with_options(sql, QueryOptions::default())
     }
 
-    /// Executes a `PLAN-045` SQL query with [`QueryOptions`] against the current state.
-    pub fn query_with_options(
-        &mut self,
+    /// Executes a XOD SQL `SELECT` query with [`QueryOptions`] (parameters, limits) against the current state.
+    pub fn sql_with_options(
+        &self,
         sql: &str,
         options: QueryOptions<'_>,
     ) -> Result<std::result::Result<SqlResult, SqlError>> {

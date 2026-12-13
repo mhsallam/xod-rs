@@ -28,36 +28,30 @@ A database written by .NET opens directly in Rust, the `xod` CLI, or a browser t
 ## Rust quick start
 
 ```rust
-use xod_core::{define_xod_entity, DurabilityMode, Encoding, EngineOptions, XodEngine};
-use xod_fs::FsStorage;
+use xod_core::define_xod_entity;
+use xod_fs::XodContext;
 
-define_xod_entity! {
-    struct Customer in "Shop.Customer" ("Customer") {
-        Id: i64 [key, autonumber],
-        Email: String [unique, required],
-        Name: String [required],
-        Country: String [indexed],
+define_xod_entity!(
+    struct Customer => "Shop.Customer" {
+        id: i64 => "Id" [key, autonumber],
+        email: String => "Email" [required, unique],
+        name: String => "Name" [required],
+        country: String => "Country" [indexed],
     }
-}
+);
 
-let mut eng = XodEngine::open_or_create(
-    FsStorage::new("shop.xod"),
-    EngineOptions {
-        encoding: Encoding::Xml,
-        durability: DurabilityMode::Immediate,
-        ..Default::default()
-    },
-)?;
+let mut db = XodContext::open("shop.xod")?;
 
-eng.register_entity::<Customer>()?;
-eng.insert_entity(&Customer {
-    Id: 0,
-    Email: "nadia@example.com".into(),
-    Name: "Nadia".into(),
-    Country: "SA".into(),
+// Auto-registers the table on first use — mirrors .NET's XodContext
+db.insert(&Customer {
+    id: 0,
+    email: "nadia@example.com".into(),
+    name: "Nadia".into(),
+    country: "SA".into(),
 })?;
 
-let rows = eng.query("SELECT Name, Email FROM \"Shop.Customer\" WHERE Country = 'SA'")?;
+let sa = db.query::<Customer, _>(|c| c.country == "SA")?;
+let rows = db.sql("SELECT Name, Email FROM \"Shop.Customer\" WHERE Country = 'SA'")??;
 ```
 
 For large multi-hundred-megabyte workloads with many concurrent readers, `PagedEngine` opens a database by reading only its root file, `.xtab` manifests, and `XIDX2` indexes, loading individual `.xpag` pages lazily behind per-page `RwLock`s.

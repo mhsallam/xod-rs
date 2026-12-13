@@ -144,7 +144,7 @@ impl<T: XodField> XodField for Option<T> {
 
 impl Database {
     /// Decodes all rows of table `T::table_name()` into strongly-typed Rust structs.
-    pub fn select_entities<T: XodEntity>(&self) -> Result<Vec<T>> {
+    pub fn select<T: XodEntity>(&self) -> Result<Vec<T>> {
         let Some(table) = self.tables.get(T::table_name()).or_else(|| {
             self.tables.iter().find_map(|(k, v)| {
                 let short = k.rsplit('.').next().unwrap_or(k.as_str());
@@ -163,6 +163,34 @@ impl Database {
         }
         Ok(out)
     }
+
+    /// Returns the first row of `T` matching `predicate`, if any.
+    pub fn find<T: XodEntity, F: FnMut(&T) -> bool>(&self, mut predicate: F) -> Result<Option<T>> {
+        for item in self.select::<T>()? {
+            if predicate(&item) {
+                return Ok(Some(item));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Counts all rows of `T` in the database.
+    pub fn count<T: XodEntity>(&self) -> usize {
+        self.tables
+            .get(T::table_name())
+            .or_else(|| {
+                self.tables.iter().find_map(|(k, v)| {
+                    let short = k.rsplit('.').next().unwrap_or(k.as_str());
+                    if short.eq_ignore_ascii_case(T::entity_name()) {
+                        Some(v)
+                    } else {
+                        None
+                    }
+                })
+            })
+            .map(|t| t.rows.len())
+            .unwrap_or(0)
+    }
 }
 
 /// Declarative macro to implement [`XodEntity`] for a Rust struct with zero proc-macro overhead.
@@ -177,6 +205,7 @@ impl Database {
 ///     }
 /// );
 /// ```
+#[cfg(feature = "write")]
 #[macro_export]
 macro_rules! define_xod_entity {
     (
@@ -219,7 +248,6 @@ macro_rules! define_xod_entity {
                 })
             }
 
-            #[cfg(feature = "write")]
             fn table_spec() -> $crate::engine::TableSpec {
                 let mut columns = Vec::new();
                 $(
@@ -247,4 +275,50 @@ macro_rules! define_xod_entity {
     (@flag $col:ident, required) => { $col.required() };
     (@flag $col:ident, unique) => { $col.unique() };
     (@flag $col:ident, indexed) => { $col.indexed() };
+}
+
+#[cfg(not(feature = "write"))]
+#[macro_export]
+macro_rules! define_xod_entity {
+    (
+        $(#[$meta:meta])*
+        $vis:vis struct $struct_name:ident => $table_name:literal {
+            $(
+                $field:ident : $ty:ty => $col_name:literal $( [ $( $flag:ident ),* $(,)? ] )?
+            ),* $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis struct $struct_name {
+            $( pub $field: $ty, )*
+        }
+
+        impl $crate::entity::XodEntity for $struct_name {
+            fn table_name() -> &'static str {
+                $table_name
+            }
+
+            fn to_fields(&self) -> ::std::collections::BTreeMap<String, Option<String>> {
+                let mut m = ::std::collections::BTreeMap::new();
+                $(
+                    m.insert(
+                        $col_name.to_string(),
+                        <$ty as $crate::entity::XodField>::to_xod_field(&self.$field),
+                    );
+                )*
+                m
+            }
+
+            fn from_row(row: &$crate::Row) -> $crate::Result<Self> {
+                Ok(Self {
+                    $(
+                        $field: <$ty as $crate::entity::XodField>::from_xod_field(
+                            $crate::entity::row_field_str(row, $col_name),
+                            $col_name,
+                        )?,
+                    )*
+                })
+            }
+        }
+    };
 }

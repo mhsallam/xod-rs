@@ -62,7 +62,7 @@ fn crud_autonumber_constraints_crypto_and_delta_index_roundtrip() {
     .unwrap();
 
     // 1. Insert valid rows (auto-number Id + Uid, hash PasswordHash, encrypt ApiKey)
-    eng.insert(
+    eng.insert_raw(
         "User",
         fields(&[
             ("Email", Some("alice@example.com")),
@@ -72,7 +72,7 @@ fn crud_autonumber_constraints_crypto_and_delta_index_roundtrip() {
         ]),
     )
     .unwrap();
-    eng.insert(
+    eng.insert_raw(
         "User",
         fields(&[
             ("Email", Some("bob@example.com")),
@@ -85,19 +85,19 @@ fn crud_autonumber_constraints_crypto_and_delta_index_roundtrip() {
 
     // 2. [Required] rejection leaves nothing behind
     assert!(eng
-        .insert("User", fields(&[("Email", None), ("Role", Some("guest"))]))
+        .insert_raw("User", fields(&[("Email", None), ("Role", Some("guest"))]))
         .is_err());
 
     // 3. [UniqueKey] rejection on single insert & atomic batch rollback
     assert!(eng
-        .insert(
+        .insert_raw(
             "User",
             fields(&[("Email", Some("alice@example.com")), ("Role", Some("dup"))])
         )
         .is_err());
 
     assert!(eng
-        .insert_batch(
+        .insert_batch_raw(
             "User",
             vec![
                 fields(&[("Email", Some("carol@example.com")), ("Role", Some("member"))]),
@@ -108,7 +108,7 @@ fn crud_autonumber_constraints_crypto_and_delta_index_roundtrip() {
 
     // 4. Incremental update + delta-log index update
     let updated = eng
-        .update(
+        .update_raw(
             "User",
             "2",
             fields(&[("Role", Some("admin")), ("ApiKey", Some("sk-bob-rotated"))]),
@@ -213,16 +213,16 @@ fn cascade_deletes_children_and_self_referencing_tree() {
     })
     .unwrap();
 
-    eng.insert("Customer", fields(&[("Name", Some("Nadia"))])).unwrap();
-    eng.insert("Customer", fields(&[("Name", Some("Omar"))])).unwrap();
-    eng.insert("Order", fields(&[("CustomerId", Some("1"))])).unwrap();
-    eng.insert("Order", fields(&[("CustomerId", Some("2"))])).unwrap();
-    eng.insert("Line", fields(&[("OrderId", Some("1"))])).unwrap();
-    eng.insert("Line", fields(&[("OrderId", Some("1"))])).unwrap();
-    eng.insert("Line", fields(&[("OrderId", Some("2"))])).unwrap();
+    eng.insert_raw("Customer", fields(&[("Name", Some("Nadia"))])).unwrap();
+    eng.insert_raw("Customer", fields(&[("Name", Some("Omar"))])).unwrap();
+    eng.insert_raw("Order", fields(&[("CustomerId", Some("1"))])).unwrap();
+    eng.insert_raw("Order", fields(&[("CustomerId", Some("2"))])).unwrap();
+    eng.insert_raw("Line", fields(&[("OrderId", Some("1"))])).unwrap();
+    eng.insert_raw("Line", fields(&[("OrderId", Some("1"))])).unwrap();
+    eng.insert_raw("Line", fields(&[("OrderId", Some("2"))])).unwrap();
 
     // Deleting Customer 1 must cascade to Order 1 + Lines 1 & 2 (4 rows total)
-    let deleted = eng.delete("Customer", "1").unwrap();
+    let deleted = eng.delete_raw("Customer", "1").unwrap();
     assert_eq!(deleted, 4);
 
     let db = Database::open(eng.storage(), OpenOptions::default()).unwrap();
@@ -232,12 +232,12 @@ fn cascade_deletes_children_and_self_referencing_tree() {
     assert!(db.verify_indexes(None).is_ok());
 
     // Self-referencing tree with a cycle: 10 -> 11 -> 12 -> 10, plus unrelated 20
-    eng.insert("Node", fields(&[("Id", Some("10")), ("ParentId", Some("12"))])).unwrap();
-    eng.insert("Node", fields(&[("Id", Some("11")), ("ParentId", Some("10"))])).unwrap();
-    eng.insert("Node", fields(&[("Id", Some("12")), ("ParentId", Some("11"))])).unwrap();
-    eng.insert("Node", fields(&[("Id", Some("20")), ("ParentId", None)])).unwrap();
+    eng.insert_raw("Node", fields(&[("Id", Some("10")), ("ParentId", Some("12"))])).unwrap();
+    eng.insert_raw("Node", fields(&[("Id", Some("11")), ("ParentId", Some("10"))])).unwrap();
+    eng.insert_raw("Node", fields(&[("Id", Some("12")), ("ParentId", Some("11"))])).unwrap();
+    eng.insert_raw("Node", fields(&[("Id", Some("20")), ("ParentId", None)])).unwrap();
 
-    let del_nodes = eng.delete("Node", "10").unwrap();
+    let del_nodes = eng.delete_raw("Node", "10").unwrap();
     assert_eq!(del_nodes, 3);
     let db2 = Database::open(eng.storage(), OpenOptions::default()).unwrap();
     assert_eq!(db2.tables["Org.Node"].rows.len(), 1);
@@ -264,18 +264,18 @@ fn explicit_transaction_rollback_and_buffered_flush() {
         cascades: vec![],
     })
     .unwrap();
-    eng.insert("Note", fields(&[("Text", Some("committed"))])).unwrap();
+    eng.insert_raw("Note", fields(&[("Text", Some("committed"))])).unwrap();
     eng.flush().unwrap();
 
     eng.begin_transaction().unwrap();
-    eng.insert("Note", fields(&[("Text", Some("uncommitted"))])).unwrap();
+    eng.insert_raw("Note", fields(&[("Text", Some("uncommitted"))])).unwrap();
     eng.rollback();
 
     let db = Database::open(eng.storage(), OpenOptions::default()).unwrap();
     assert_eq!(db.tables["T.Note"].rows.len(), 1);
 
     eng.begin_transaction().unwrap();
-    eng.insert("Note", fields(&[("Text", Some("tx-ok"))])).unwrap();
+    eng.insert_raw("Note", fields(&[("Text", Some("tx-ok"))])).unwrap();
     eng.commit().unwrap();
 
     let db2 = Database::open(eng.storage(), OpenOptions::default()).unwrap();
@@ -340,14 +340,14 @@ fn wal_crash_recovery_restores_exact_last_committed_state() {
         cascades: vec![],
     })
     .unwrap();
-    eng.insert("Item", fields(&[("Label", Some("v1"))])).unwrap();
+    eng.insert_raw("Item", fields(&[("Label", Some("v1"))])).unwrap();
 
     // Arm crash on the 2nd write of the next commit (right after transaction.xwal is written,
     // while writing the updated page / table!).
     eng.storage_mut().write_count = 0;
     eng.storage_mut().fail_on_write_index = Some(2);
 
-    let err = eng.insert("Item", fields(&[("Label", Some("v2-crashed"))]));
+    let err = eng.insert_raw("Item", fields(&[("Label", Some("v2-crashed"))]));
     assert!(err.is_err(), "simulated crash must fail commit");
 
     // Disable fault injector and verify storage was automatically rolled back cleanly.
@@ -444,7 +444,7 @@ fn compact_change_password_drop_lock_backup_and_read_mjs_interop() {
     .unwrap();
 
     for i in 1..=12 {
-        eng.insert(
+        eng.insert_raw(
             "Rec",
             fields(&[
                 ("Tag", Some(if i % 2 == 0 { "even" } else { "odd" })),
@@ -453,11 +453,11 @@ fn compact_change_password_drop_lock_backup_and_read_mjs_interop() {
         )
         .unwrap();
     }
-    eng.insert("Temp", fields(&[])).unwrap();
+    eng.insert_raw("Temp", fields(&[])).unwrap();
 
     // Delete 8 rows, leaving 4 scattered across 3 pages; also drop Temp table.
     let del = eng
-        .delete_where("Rec", |el| {
+        .delete_where_raw("Rec", |el| {
             el.child("Id")
                 .and_then(|c| c.text.as_deref())
                 .and_then(|s| s.parse::<i64>().ok())
@@ -571,5 +571,84 @@ fn compact_change_password_drop_lock_backup_and_read_mjs_interop() {
     assert_eq!(plain_again.secrets, vec!["sec-1", "sec-2", "sec-3", "sec-4"]);
 
     drop(_lock);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn xod_context_high_level_api_and_exclusive_lock() {
+    use xod_core::define_xod_entity;
+    use xod_fs::XodContext;
+
+    define_xod_entity!(
+        #[derive(Debug, PartialEq)]
+        struct Customer => "Shop.Customer" {
+            id: i64 => "Id" [key, autonumber],
+            email: String => "Email" [required, unique],
+            name: String => "Name" [required],
+            country: String => "Country" [indexed],
+        }
+    );
+
+    let tmp = std::env::temp_dir().join("xod_rs_context_api_test");
+    let _ = fs::remove_dir_all(&tmp);
+    let db_path = tmp.join("shop.xod");
+
+    {
+        let mut db = XodContext::open(&db_path).unwrap();
+
+        // Exclusive lock prevents a second open while db is alive.
+        assert!(XodContext::open(&db_path).is_err());
+
+        db.insert(&Customer {
+            id: 0,
+            email: "nadia@example.com".into(),
+            name: "Nadia".into(),
+            country: "SA".into(),
+        })
+        .unwrap();
+        db.insert_range(&[
+            Customer {
+                id: 0,
+                email: "omar@example.com".into(),
+                name: "Omar".into(),
+                country: "AE".into(),
+            },
+            Customer {
+                id: 0,
+                email: "sara@example.com".into(),
+                name: "Sara".into(),
+                country: "SA".into(),
+            },
+        ])
+        .unwrap();
+
+        assert_eq!(db.count::<Customer>(), 3);
+        let sa = db.query::<Customer, _>(|c| c.country == "SA").unwrap();
+        assert_eq!(sa.len(), 2);
+
+        let mut nadia = db
+            .find::<Customer, _>(|c| c.email == "nadia@example.com")
+            .unwrap()
+            .unwrap();
+        nadia.name = "Nadia K.".into();
+        assert!(db.update(&nadia).unwrap());
+
+        let sql_res = db
+            .sql("SELECT Name FROM \"Shop.Customer\" WHERE Id = 1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(sql_res.rows[0][0].to_json(), serde_json::json!("Nadia K."));
+
+        assert_eq!(db.delete(&sa[1]).unwrap(), 1);
+        assert_eq!(db.count::<Customer>(), 2);
+    }
+
+    // Lock released on Drop: re-opening cleanly reads persisted rows.
+    let db2 = XodContext::open(&db_path).unwrap();
+    let rows: Vec<Customer> = db2.select().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].name, "Nadia K.");
+    drop(db2);
+
     let _ = fs::remove_dir_all(&tmp);
 }

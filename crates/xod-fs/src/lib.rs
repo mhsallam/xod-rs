@@ -1,10 +1,11 @@
 use std::fs::{self, OpenOptions as FsOpenOptions};
 use std::io::Write;
+use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
 use xod_core::{
-    pack_xodx, unpack_xodx, Database, OpenOptions, Result, StorageBackend, WritableStorage,
-    XodError, ZipStorage,
+    pack_xodx, unpack_xodx, Database, Encoding, EngineOptions, OpenOptions, Result, StorageBackend,
+    WritableStorage, XodEngine, XodError, ZipStorage,
 };
 
 /// Local filesystem [`StorageBackend`] & [`WritableStorage`] rooted at a XOD database directory.
@@ -284,4 +285,88 @@ pub fn unpack_xodx_to_dir(
         })?;
     }
     Ok(files.len())
+}
+
+/// High-level embedded database context mirroring `.NET`'s `XodContext`.
+///
+/// Opens or creates a XOD database at `path`, holds an exclusive [`FsLock`] for the lifetime of the
+/// handle, and exposes the typed `XodEntity` API (`insert`, `insert_range`, `update`, `delete`,
+/// `select`, `query`, `find`, `count`, `sql`) via [`Deref`] / [`DerefMut`] to [`XodEngine`].
+pub struct XodContext {
+    engine: XodEngine<FsStorage>,
+    _lock: FsLock,
+}
+
+impl XodContext {
+    /// Opens or creates a XOD database at `path` (a folder, or a `.xod` / `.xodj` / `.xodb` file path).
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_options(path, EngineOptions::default())
+    }
+
+    /// Opens or creates a XOD database at `path` with custom [`EngineOptions`].
+    pub fn open_with_options(path: impl AsRef<Path>, mut options: EngineOptions) -> Result<Self> {
+        let path = path.as_ref();
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase());
+
+        let (dir, inferred_name, inferred_enc) = match ext.as_deref() {
+            Some("xod") | Some("xodj") | Some("xodb") if !path.is_dir() => {
+                let enc = match ext.as_deref() {
+                    Some("xodj") => Encoding::Json,
+                    Some("xodb") => Encoding::Binary,
+                    _ => Encoding::Xml,
+                };
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("app")
+                    .to_string();
+                let dir = match path.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                    _ => path.to_path_buf(),
+                };
+                (dir, Some(stem), Some(enc))
+            }
+            _ => (path.to_path_buf(), None, None),
+        };
+
+        if let Some(name) = inferred_name {
+            if options.db_name == "app" {
+                options.db_name = name;
+            }
+        }
+        if let Some(enc) = inferred_enc {
+            if options.encoding == Encoding::Xml {
+                options.encoding = enc;
+            }
+        }
+
+        fs::create_dir_all(&dir).map_err(|e| XodError::Storage {
+            file: dir.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let lock = FsLock::acquire(&dir)?;
+        let storage = FsStorage::new(&dir);
+        let engine = XodEngine::open_or_create(storage, options)?;
+        Ok(Self {
+            engine,
+            _lock: lock,
+        })
+    }
+}
+
+impl Deref for XodContext {
+    type Target = XodEngine<FsStorage>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
+}
+
+impl DerefMut for XodContext {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.engine
+    }
 }

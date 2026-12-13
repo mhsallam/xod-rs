@@ -338,8 +338,8 @@ mod tests {
 
         let mem = MemoryStorage::new();
         let mut eng = XodEngine::open_or_create(mem, EngineOptions::default()).unwrap();
-        eng.register_entity::<Product>().unwrap();
-        eng.insert_entities(&[
+        // Auto-registers Shop.Product on first insert — no manual register call needed!
+        eng.insert_range(&[
             Product {
                 id: 0,
                 sku: "SKU-1".to_string(),
@@ -357,7 +357,8 @@ mod tests {
         ])
         .unwrap();
 
-        let loaded: Vec<Product> = eng.select_entities().unwrap();
+        assert_eq!(eng.count::<Product>(), 2);
+        let loaded: Vec<Product> = eng.select().unwrap();
         assert_eq!(loaded.len(), 2);
         assert_eq!(loaded[0].id, 1);
         assert_eq!(loaded[0].sku, "SKU-1");
@@ -366,5 +367,23 @@ mod tests {
         assert_eq!(loaded[1].id, 2);
         assert_eq!(loaded[1].weight, None);
         assert!(!loaded[1].active);
+
+        let active_only = eng.query::<Product, _>(|p| p.active).unwrap();
+        assert_eq!(active_only.len(), 1);
+        let mut kettle = eng.find::<Product, _>(|p| p.sku == "SKU-1").unwrap().unwrap();
+        kettle.name = "Steel Kettle".to_string();
+        assert!(eng.update(&kettle).unwrap());
+        assert_eq!(
+            eng.find::<Product, _>(|p| p.id == 1).unwrap().unwrap().name,
+            "Steel Kettle"
+        );
+        let sql_res = eng
+            .sql("SELECT Name FROM \"Shop.Product\" WHERE Id = 1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(sql_res.rows[0][0].to_json(), serde_json::json!("Steel Kettle"));
+
+        assert_eq!(eng.delete(&loaded[1]).unwrap(), 1);
+        assert_eq!(eng.count::<Product>(), 1);
     }
 }
