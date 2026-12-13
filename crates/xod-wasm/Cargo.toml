@@ -4,8 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
-description = "WebAssembly bindings for reading XOD databases in the browser"
+readme = "../../README.md"
+keywords = ["database", "embedded", "xod", "wasm", "sql"]
+categories = ["database-implementations", "wasm"]
+description = "WebAssembly bindings for querying XOD and .xodx databases in the browser"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

@@ -4,8 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+homepage.workspace = true
 rust-version.workspace = true
-description = "Local filesystem StorageBackend for xod-core"
+readme = "../../README.md"
+keywords = ["database", "embedded", "xod", "filesystem", "archive"]
+categories = ["database-implementations", "filesystem"]
+description = "Local filesystem storage, exclusive locking, backup, and .xodx archive support for XOD"
 
 [dependencies]
 xod-core = { workspace = true, features = ["write"] }

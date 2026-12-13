@@ -1,0 +1,7 @@
+#!/bin/sh
+# Block commits that name the machine (CPU model, core/thread count, RAM, OS build, patch level).
+# Enabled per clone with: git config core.hooksPath .githooks
+CHECK="../xod2/tools/no-machine-details.mjs"
+if [ -f "$CHECK" ]; then
+  node "$CHECK"
+fi
