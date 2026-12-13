@@ -9,6 +9,8 @@ pub mod entity;
 pub mod error;
 pub mod index;
 pub mod lazy;
+#[cfg(feature = "write")]
+pub mod paged;
 pub mod schema;
 pub mod sql;
 pub mod storage;
@@ -38,6 +40,8 @@ pub use index::{
     encode_index_delta, norm_key, read_index, write_index_v2, IndexDeltaOp, IndexForm, TableIndex,
 };
 pub use lazy::LazyDatabase;
+#[cfg(feature = "write")]
+pub use paged::{PagedEngine, PagedOptions, PagedRow, RowLoc};
 pub use schema::{
     parse_column_types_json, parse_schema_manifest, ColumnType, DatabaseColumnTypes,
     TableColumnTypes,

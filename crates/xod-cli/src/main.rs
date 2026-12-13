@@ -1,4 +1,5 @@
 mod bench;
+mod xodbench;
 
 use std::env;
 use std::path::PathBuf;
@@ -25,6 +26,7 @@ fn usage() {
     eprintln!("  xod-rs pack            <dir> <out.xodx>");
     eprintln!("  xod-rs unpack          <in.xodx> <out-dir>");
     eprintln!("  xod-rs bench           [--rows <n>]");
+    eprintln!("  xod-rs xodbench        [--iterations <n>] [--suite flat|relational|concurrency] [--smoke] [--out <file.json>]");
 }
 
 fn main() -> ExitCode {
@@ -35,6 +37,72 @@ fn main() -> ExitCode {
     }
 
     let cmd = args[0].as_str();
+
+    if cmd == "xodbench-worker" {
+        if args.len() != 5 {
+            eprintln!("error: xodbench-worker expects <engine> <suite> <scale> <iter>");
+            return ExitCode::from(2);
+        }
+        let iter: usize = args[4].parse().unwrap_or(1);
+        let run = xodbench::run_worker(&args[1], &args[2], &args[3], iter);
+        println!("{}", serde_json::to_string(&run).unwrap());
+        return ExitCode::SUCCESS;
+    }
+
+    if cmd == "xodbench" {
+        let mut iterations = 3usize;
+        let mut smoke = false;
+        let mut only_suite: Option<String> = None;
+        let mut out_path: Option<PathBuf> = None;
+        let mut j = 1;
+        while j < args.len() {
+            match args[j].as_str() {
+                "--iterations" if j + 1 < args.len() => {
+                    iterations = match args[j + 1].parse() {
+                        Ok(n) if n > 0 => n,
+                        _ => {
+                            eprintln!("error: --iterations must be a positive integer");
+                            return ExitCode::from(2);
+                        }
+                    };
+                    j += 2;
+                }
+                "--smoke" => {
+                    smoke = true;
+                    j += 1;
+                }
+                "--suite" if j + 1 < args.len() => {
+                    only_suite = Some(args[j + 1].clone());
+                    j += 2;
+                }
+                "--out" if j + 1 < args.len() => {
+                    out_path = Some(PathBuf::from(&args[j + 1]));
+                    j += 2;
+                }
+                other => {
+                    eprintln!("error: unknown xodbench option '{other}'");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+        return match xodbench::run_orchestrator(
+            iterations,
+            smoke,
+            only_suite.as_deref(),
+            out_path.as_deref(),
+        ) {
+            Ok(results) => {
+                if out_path.is_none() {
+                    println!("{}", serde_json::to_string_pretty(&results).unwrap());
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     if cmd == "bench" {
         let mut rows = 10_000usize;
