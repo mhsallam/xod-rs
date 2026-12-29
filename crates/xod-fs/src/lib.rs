@@ -2,10 +2,12 @@ use std::fs::{self, OpenOptions as FsOpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use xod_core::{
-    pack_xodx, unpack_xodx, Database, Encoding, EngineOptions, OpenOptions, Result, StorageBackend,
-    WritableStorage, XodEngine, XodError, ZipStorage,
+    pack_xodx, unpack_xodx, Database, Encoding, EngineOptions, OpenOptions, PagedEngine,
+    PagedOptions, Result, StorageBackend, WritableStorage, XodEngine, XodEntity, XodError,
+    ZipStorage,
 };
 
 /// Local filesystem [`StorageBackend`] & [`WritableStorage`] rooted at a XOD database directory.
@@ -296,6 +298,34 @@ pub fn unpack_xodx_to_dir(
     Ok(files.len())
 }
 
+fn resolve_context_path(path: &Path) -> (PathBuf, Option<String>, Option<Encoding>) {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+
+    match ext.as_deref() {
+        Some("xod") | Some("xodj") | Some("xodb") if !path.is_dir() => {
+            let enc = match ext.as_deref() {
+                Some("xodj") => Encoding::Json,
+                Some("xodb") => Encoding::Binary,
+                _ => Encoding::Xml,
+            };
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("app")
+                .to_string();
+            let dir = match path.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+                _ => path.to_path_buf(),
+            };
+            (dir, Some(stem), Some(enc))
+        }
+        _ => (path.to_path_buf(), None, None),
+    }
+}
+
 /// High-level embedded database context mirroring `.NET`'s `XodContext`.
 ///
 /// Opens or creates a XOD database at `path`, holds an exclusive [`FsLock`] for the lifetime of the
@@ -314,32 +344,7 @@ impl XodContext {
 
     /// Opens or creates a XOD database at `path` with custom [`EngineOptions`].
     pub fn open_with_options(path: impl AsRef<Path>, mut options: EngineOptions) -> Result<Self> {
-        let path = path.as_ref();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase());
-
-        let (dir, inferred_name, inferred_enc) = match ext.as_deref() {
-            Some("xod") | Some("xodj") | Some("xodb") if !path.is_dir() => {
-                let enc = match ext.as_deref() {
-                    Some("xodj") => Encoding::Json,
-                    Some("xodb") => Encoding::Binary,
-                    _ => Encoding::Xml,
-                };
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("app")
-                    .to_string();
-                let dir = match path.parent() {
-                    Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-                    _ => path.to_path_buf(),
-                };
-                (dir, Some(stem), Some(enc))
-            }
-            _ => (path.to_path_buf(), None, None),
-        };
+        let (dir, inferred_name, inferred_enc) = resolve_context_path(path.as_ref());
 
         if let Some(name) = inferred_name {
             if options.db_name == "app" {
@@ -377,5 +382,80 @@ impl Deref for XodContext {
 impl DerefMut for XodContext {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.engine
+    }
+}
+
+/// High-level lazy-loading, multi-reader database context backed by [`PagedEngine`].
+///
+/// Opens or creates a XOD database at `path`, holds an exclusive [`FsLock`] for the lifetime of
+/// the handle, exposes the typed [`XodEntity`] API via [`Deref`] to [`PagedEngine`], and allows
+/// spawning concurrent reader threads via [`engine`](Self::engine).
+///
+/// Any buffered writes are automatically flushed when `XodPagedContext` is dropped (best-effort
+/// while the [`FsLock`] is still held; call [`PagedEngine::flush`] explicitly to observe I/O
+/// errors).
+pub struct XodPagedContext {
+    engine: Arc<PagedEngine<FsStorage>>,
+    _lock: FsLock,
+}
+
+impl XodPagedContext {
+    /// Opens or creates a lazy-loading XOD database at `path` (a folder, or a `.xod` / `.xodj` /
+    /// `.xodb` root file path).
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_options(path, PagedOptions::default())
+    }
+
+    /// Opens or creates a lazy-loading XOD database at `path` with custom [`PagedOptions`].
+    pub fn open_with_options(path: impl AsRef<Path>, mut options: PagedOptions) -> Result<Self> {
+        let (dir, inferred_name, inferred_enc) = resolve_context_path(path.as_ref());
+
+        if let Some(name) = inferred_name {
+            if options.db_name == "app" {
+                options.db_name = name;
+            }
+        }
+        if let Some(enc) = inferred_enc {
+            if options.encoding == Encoding::Xml {
+                options.encoding = enc;
+            }
+        }
+
+        fs::create_dir_all(&dir).map_err(|e| XodError::Storage {
+            file: dir.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let lock = FsLock::acquire(&dir)?;
+        let storage = FsStorage::new(&dir);
+        let engine = Arc::new(PagedEngine::open_or_create(storage, options)?);
+        Ok(Self {
+            engine,
+            _lock: lock,
+        })
+    }
+
+    /// Returns a cloned [`Arc`] handle to the underlying [`PagedEngine`] so callers can share it
+    /// across concurrent reader threads.
+    pub fn engine(&self) -> Arc<PagedEngine<FsStorage>> {
+        Arc::clone(&self.engine)
+    }
+
+    /// O(1) typed row count for entity `T` read from page metadata without loading `.xpag` files.
+    pub fn count<T: XodEntity>(&self) -> usize {
+        self.engine.count_entities::<T>()
+    }
+}
+
+impl Deref for XodPagedContext {
+    type Target = PagedEngine<FsStorage>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.engine
+    }
+}
+
+impl Drop for XodPagedContext {
+    fn drop(&mut self) {
+        let _ = self.engine.flush();
     }
 }

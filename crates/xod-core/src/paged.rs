@@ -7,8 +7,10 @@ use crate::codec::{
     parse_doc, read_i32_le, read_i64_le, read_leb128_str, write_doc, write_i32_le, write_i64_le,
     write_leb128_str, Encoding,
 };
+use crate::database::{FieldValue, Row};
 use crate::dom::Element;
 use crate::engine::{DurabilityMode, TableSpec};
+use crate::entity::XodEntity;
 use crate::error::{Result, XodError};
 use crate::index::{encode_index_delta, norm_key, ordinal_cmp, IndexDeltaOp};
 use crate::schema::ColumnType;
@@ -275,31 +277,7 @@ impl<S: StorageBackend + WritableStorage + Send + Sync> PagedEngine<S> {
         let tname = spec.table_name.clone();
         let mut tables = self.tables.write().unwrap();
 
-        let pk_col_idx = spec.columns.iter().position(|c| c.key);
-        let pk_is_int = pk_col_idx
-            .map(|i| matches!(spec.columns[i].col_type, ColumnType::Int))
-            .unwrap_or(false);
-
-        let mut indexes = Vec::new();
-        let mut col_to_index_pos = HashMap::new();
-        for (i, col) in spec.columns.iter().enumerate() {
-            if col.key || col.unique || col.indexed {
-                let unique = col.key || col.unique;
-                let bucket = match (&col.col_type, unique) {
-                    (ColumnType::Int, true) => IndexBucket::IntUnique(HashMap::new()),
-                    (ColumnType::Int, false) => IndexBucket::IntMulti(HashMap::new()),
-                    (_, true) => IndexBucket::StrUnique(HashMap::new()),
-                    (_, false) => IndexBucket::StrMulti(HashMap::new()),
-                };
-                col_to_index_pos.insert(i, indexes.len());
-                indexes.push(ColumnIndex {
-                    col_idx: i,
-                    col_name: col.name.clone(),
-                    col_type: col.col_type.clone(),
-                    bucket,
-                });
-            }
-        }
+        let (pk_col_idx, pk_is_int, indexes, col_to_index_pos) = build_table_indexes(&spec);
 
         if let Some(existing_arc) = tables.get(&tname).cloned() {
             let mut tbl = existing_arc.write().unwrap();
@@ -350,6 +328,600 @@ impl<S: StorageBackend + WritableStorage + Send + Sync> PagedEngine<S> {
             .ok_or_else(|| XodError::InvalidDatabase(format!("table '{table}' not registered")))
     }
 
+    /// Ensures the table for entity `T` exists and has its schema & indexes hydrated.
+    ///
+    /// - Fast path (already registered & hydrated): acquires only shared read locks.
+    /// - Existing table on disk: hydrates its `.xidx` indexes lazily without loading `.xpag` files.
+    /// - New table: registers `T::table_spec()`.
+    fn ensure_entity_table<T: XodEntity>(&self) -> Result<Arc<RwLock<PagedTable>>> {
+        let tname = T::table_name();
+        {
+            let tables = self.tables.read().unwrap();
+            if let Some(arc) = tables.get(tname) {
+                if !arc.read().unwrap().spec.columns.is_empty() {
+                    return Ok(arc.clone());
+                }
+            }
+        }
+
+        let spec = T::table_spec();
+        let mut tables = self.tables.write().unwrap();
+        if let Some(existing_arc) = tables.get(tname).cloned() {
+            let mut tbl = existing_arc.write().unwrap();
+            if !tbl.spec.columns.is_empty() {
+                return Ok(existing_arc.clone());
+            }
+            self.hydrate_table_locked(&mut tbl, spec)?;
+            return Ok(existing_arc.clone());
+        }
+
+        let (pk_col_idx, pk_is_int, indexes, col_to_index_pos) = build_table_indexes(&spec);
+        let mut next_tid = self.next_table_id.write().unwrap();
+        let tid = *next_tid;
+        *next_tid += 1;
+
+        let has_indexes = !indexes.is_empty();
+        let arc = Arc::new(RwLock::new(PagedTable {
+            table_id: tid,
+            spec,
+            pk_col_idx,
+            pk_is_int,
+            autonumber: 0,
+            pages: Vec::new(),
+            page_code_to_idx: HashMap::new(),
+            next_page_num: 1,
+            indexes,
+            col_to_index_pos,
+            has_xidx_on_disk: false,
+            needs_full_xidx_rewrite: has_indexes,
+            pending_deltas: Vec::new(),
+            tab_dirty: true,
+            deferred_xidx_raw: None,
+        }));
+        tables.insert(tname.to_string(), arc.clone());
+        Ok(arc)
+    }
+
+    /// Returns the table for entity `T` if it already exists, hydrating its schema & indexes lazily
+    /// on first access without creating a new table when absent.
+    fn get_or_hydrate_entity_table<T: XodEntity>(&self) -> Result<Option<Arc<RwLock<PagedTable>>>> {
+        let tname = T::table_name();
+        {
+            let tables = self.tables.read().unwrap();
+            let Some(arc) = tables.get(tname) else {
+                return Ok(None);
+            };
+            if !arc.read().unwrap().spec.columns.is_empty() {
+                return Ok(Some(arc.clone()));
+            }
+        }
+
+        let spec = T::table_spec();
+        let tables = self.tables.read().unwrap();
+        let Some(existing_arc) = tables.get(tname).cloned() else {
+            return Ok(None);
+        };
+        drop(tables);
+
+        let mut tbl = existing_arc.write().unwrap();
+        if tbl.spec.columns.is_empty() {
+            self.hydrate_table_locked(&mut tbl, spec)?;
+        }
+        Ok(Some(existing_arc.clone()))
+    }
+
+    fn hydrate_table_locked(&self, tbl: &mut PagedTable, spec: TableSpec) -> Result<()> {
+        let (pk_col_idx, pk_is_int, indexes, col_to_index_pos) = build_table_indexes(&spec);
+        tbl.spec = spec;
+        tbl.pk_col_idx = pk_col_idx;
+        tbl.pk_is_int = pk_is_int;
+        tbl.indexes = indexes;
+        tbl.col_to_index_pos = col_to_index_pos;
+
+        if let Some(raw) = tbl.deferred_xidx_raw.take() {
+            let page_map = tbl.page_code_to_idx.clone();
+            parse_xidx_into_table(&raw, &page_map, &mut tbl.indexes)?;
+        } else if !tbl.has_xidx_on_disk && !tbl.pages.is_empty() && !tbl.indexes.is_empty() {
+            // Legacy table without an .xidx file: rebuild indexes from existing pages.
+            let encoding = self.options.encoding;
+            let pages = tbl.pages.clone();
+            for (pidx, page_arc) in pages.iter().enumerate() {
+                self.ensure_page_loaded(page_arc, &tbl.spec, encoding)?;
+                let slot = page_arc.read().unwrap();
+                if let Some(lp) = &slot.loaded {
+                    for row in &lp.rows {
+                        let loc = RowLoc {
+                            page_idx: pidx as u32,
+                            row_num: row.row_num,
+                        };
+                        for idx in &mut tbl.indexes {
+                            if let Some(val) = row.values.get(idx.col_idx).and_then(|v| v.as_deref())
+                            {
+                                insert_into_bucket(
+                                    &mut idx.bucket,
+                                    &idx.col_type,
+                                    val,
+                                    loc,
+                                    &idx.col_name,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            tbl.needs_full_xidx_rewrite = true;
+        }
+        Ok(())
+    }
+
+    // =========================================================================
+    // Typed XodEntity API (auto-registering, interior-mutable, thread-safe)
+    // =========================================================================
+
+    /// Inserts a strongly-typed [`XodEntity`], auto-registering its table on first use.
+    ///
+    /// Returns the assigned row code (`"<page>.r<row>"`), matching [`crate::XodEngine::insert`].
+    pub fn insert<T: XodEntity>(&self, entity: &T) -> Result<String> {
+        let tbl_arc = self.ensure_entity_table::<T>()?;
+        let values = {
+            let tbl = tbl_arc.read().unwrap();
+            entity_to_values(&tbl.spec, entity)
+        };
+        let (_, code) = self.insert_one_inner(&tbl_arc, values, true)?;
+        Ok(code)
+    }
+
+    /// Bulk-inserts a slice of strongly-typed [`XodEntity`] values, auto-registering the table on
+    /// first use. Returns the number of inserted rows.
+    ///
+    /// Constraint checks (`[required]`, `[key]`/`[unique]`) run atomically across the batch before
+    /// any page or index is mutated.
+    pub fn insert_range<T: XodEntity>(&self, entities: &[T]) -> Result<usize> {
+        let tbl_arc = self.ensure_entity_table::<T>()?;
+        if entities.is_empty() {
+            return Ok(0);
+        }
+        let rows: Vec<Vec<Option<String>>> = {
+            let tbl = tbl_arc.read().unwrap();
+            entities
+                .iter()
+                .map(|e| entity_to_values(&tbl.spec, e))
+                .collect()
+        };
+        let ids = self.insert_batch_inner(&tbl_arc, rows, true)?;
+        Ok(ids.len())
+    }
+
+    /// Updates a strongly-typed [`XodEntity`] matched by its `[key]` primary key column.
+    ///
+    /// Loads only the single page containing the target row and updates both page data and any
+    /// modified secondary indexes (recording incremental `XIDX2` deltas).
+    pub fn update<T: XodEntity>(&self, entity: &T) -> Result<bool> {
+        let Some(tbl_arc) = self.get_or_hydrate_entity_table::<T>()? else {
+            return Ok(false);
+        };
+        let encoding = self.options.encoding;
+        let mut tbl = tbl_arc.write().unwrap();
+
+        let pk_idx = tbl.pk_col_idx.ok_or_else(|| {
+            XodError::InvalidDatabase(format!(
+                "entity '{}' has no [key] column for update",
+                T::table_name()
+            ))
+        })?;
+        let new_values = entity_to_values(&tbl.spec, entity);
+        let pk_val = new_values
+            .get(pk_idx)
+            .and_then(|v| v.as_deref())
+            .ok_or_else(|| {
+                XodError::InvalidDatabase(format!(
+                    "entity '{}' key column '{}' is null",
+                    T::table_name(),
+                    tbl.spec.columns[pk_idx].name
+                ))
+            })?;
+
+        validate_required(&tbl.spec, &new_values)?;
+
+        let Some(&pk_ipos) = tbl.col_to_index_pos.get(&pk_idx) else {
+            return Ok(false);
+        };
+        let loc = lookup_pk_loc(&tbl.indexes[pk_ipos], pk_val)?;
+        let Some(loc) = loc else {
+            return Ok(false);
+        };
+
+        check_unique_constraints(&tbl, &new_values, Some(loc))?;
+
+        let page_arc = tbl.pages[loc.page_idx as usize].clone();
+        self.ensure_page_loaded(&page_arc, &tbl.spec, encoding)?;
+
+        let new_est = estimate_row_bytes(&tbl.spec, &new_values);
+        let (old_values, page_code) = {
+            let mut slot = page_arc.write().unwrap();
+            let Some(lp) = slot.loaded.as_mut() else {
+                return Ok(false);
+            };
+            let Some(&rpos) = lp.by_num.get(&loc.row_num) else {
+                return Ok(false);
+            };
+            let old_est = estimate_row_bytes(&tbl.spec, &lp.rows[rpos].values);
+            let old = std::mem::replace(&mut lp.rows[rpos].values, new_values.clone());
+            slot.approx_bytes = slot.approx_bytes.saturating_sub(old_est) + new_est;
+            slot.dirty = true;
+            (old, slot.page_code.clone())
+        };
+
+        let full_code = format!("{page_code}.r{}", loc.row_num);
+        let record_delta = tbl.has_xidx_on_disk && !tbl.needs_full_xidx_rewrite;
+        let mut deltas = Vec::new();
+
+        for idx in &mut tbl.indexes {
+            let old_val = old_values.get(idx.col_idx).and_then(|v| v.as_deref());
+            let new_val = new_values.get(idx.col_idx).and_then(|v| v.as_deref());
+            if old_val == new_val {
+                continue;
+            }
+            if let Some(old_s) = old_val {
+                remove_from_bucket(&mut idx.bucket, &idx.col_type, old_s, loc);
+                if record_delta {
+                    if let Some(nk) = norm_key(&idx.col_type, Some(old_s), 2)? {
+                        deltas.push(IndexDeltaOp::Remove {
+                            prop: idx.col_name.clone(),
+                            key: nk,
+                            code: full_code.clone(),
+                        });
+                    }
+                }
+            }
+            if let Some(new_s) = new_val {
+                insert_into_bucket(&mut idx.bucket, &idx.col_type, new_s, loc, &idx.col_name)?;
+                if record_delta {
+                    if let Some(nk) = norm_key(&idx.col_type, Some(new_s), 2)? {
+                        deltas.push(IndexDeltaOp::Add {
+                            prop: idx.col_name.clone(),
+                            key: nk,
+                            code: full_code.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        tbl.pending_deltas.extend(deltas);
+        drop(tbl);
+
+        if self.options.durability == DurabilityMode::Immediate {
+            self.flush()?;
+        }
+        Ok(true)
+    }
+
+    /// Deletes a strongly-typed [`XodEntity`] matched by its `[key]` primary key column.
+    ///
+    /// Returns the number of rows deleted from the entity's table (`1` if found, `0` if absent),
+    /// cascading through any registered [`crate::CascadeRule`]s.
+    pub fn delete<T: XodEntity>(&self, entity: &T) -> Result<usize> {
+        let Some(tbl_arc) = self.get_or_hydrate_entity_table::<T>()? else {
+            return Ok(0);
+        };
+        let (pk_val, pk_is_int) = {
+            let tbl = tbl_arc.read().unwrap();
+            let pk_idx = tbl.pk_col_idx.ok_or_else(|| {
+                XodError::InvalidDatabase(format!(
+                    "entity '{}' has no [key] column for delete",
+                    T::table_name()
+                ))
+            })?;
+            let fields = entity.to_fields();
+            let col_name = &tbl.spec.columns[pk_idx].name;
+            let val = fields
+                .get(col_name)
+                .and_then(|v| v.as_deref())
+                .ok_or_else(|| {
+                    XodError::InvalidDatabase(format!(
+                        "entity '{}' key column '{}' is null",
+                        T::table_name(),
+                        col_name
+                    ))
+                })?
+                .to_string();
+            (val, tbl.pk_is_int)
+        };
+
+        if pk_is_int {
+            let pk_int = pk_val.parse::<i64>().map_err(|_| {
+                XodError::InvalidDatabase(format!(
+                    "invalid integer primary key '{pk_val}' for '{}'",
+                    T::table_name()
+                ))
+            })?;
+            return self.delete_by_int_pks(T::table_name(), &[pk_int]);
+        }
+
+        self.delete_by_str_pk(&tbl_arc, &pk_val)
+    }
+
+    /// Fast O(1) indexed primary-key lookup by string key (also parses integer keys cleanly).
+    ///
+    /// Loads **only** the single target `.xpag` page if not already cached.
+    pub fn find_by_pk<T: XodEntity>(&self, pk: &str) -> Result<Option<T>> {
+        let Some(tbl_arc) = self.get_or_hydrate_entity_table::<T>()? else {
+            return Ok(None);
+        };
+        let encoding = self.options.encoding;
+
+        let (loc, page_arc, spec) = {
+            let tbl = tbl_arc.read().unwrap();
+            let Some(pk_idx) = tbl.pk_col_idx else {
+                return Ok(None);
+            };
+            let Some(&ipos) = tbl.col_to_index_pos.get(&pk_idx) else {
+                return Ok(None);
+            };
+            let Some(loc) = lookup_pk_loc(&tbl.indexes[ipos], pk)? else {
+                return Ok(None);
+            };
+            (
+                loc,
+                tbl.pages[loc.page_idx as usize].clone(),
+                tbl.spec.clone(),
+            )
+        };
+
+        self.load_entity_at::<T>(&page_arc, loc.row_num, &spec, encoding)
+    }
+
+    /// Fast O(1) indexed primary-key lookup by 64-bit integer key.
+    ///
+    /// Loads **only** the single target `.xpag` page if not already cached, and uses shared read
+    /// locks once warm so concurrent reader threads never block each other.
+    pub fn find_by_int_pk<T: XodEntity>(&self, pk: i64) -> Result<Option<T>> {
+        let Some(tbl_arc) = self.get_or_hydrate_entity_table::<T>()? else {
+            return Ok(None);
+        };
+        let encoding = self.options.encoding;
+
+        let (loc, page_arc, spec) = {
+            let tbl = tbl_arc.read().unwrap();
+            let Some(pk_idx) = tbl.pk_col_idx else {
+                return Ok(None);
+            };
+            let Some(&ipos) = tbl.col_to_index_pos.get(&pk_idx) else {
+                return Ok(None);
+            };
+            let loc = match &tbl.indexes[ipos].bucket {
+                IndexBucket::IntUnique(map) => map.get(&pk).copied(),
+                _ => None,
+            };
+            let Some(loc) = loc else {
+                return Ok(None);
+            };
+            (
+                loc,
+                tbl.pages[loc.page_idx as usize].clone(),
+                tbl.spec.clone(),
+            )
+        };
+
+        self.load_entity_at::<T>(&page_arc, loc.row_num, &spec, encoding)
+    }
+
+    /// Reads all rows of entity `T` as strongly-typed Rust structs.
+    pub fn select<T: XodEntity>(&self) -> Result<Vec<T>> {
+        let Some(tbl_arc) = self.get_or_hydrate_entity_table::<T>()? else {
+            return Ok(Vec::new());
+        };
+        let encoding = self.options.encoding;
+        let (pages, spec, total) = {
+            let tbl = tbl_arc.read().unwrap();
+            let total: usize = tbl.pages.iter().map(|p| p.read().unwrap().row_count).sum();
+            (tbl.pages.clone(), tbl.spec.clone(), total)
+        };
+
+        let mut out = Vec::with_capacity(total);
+        for page_arc in &pages {
+            self.ensure_page_loaded(page_arc, &spec, encoding)?;
+            let slot = page_arc.read().unwrap();
+            if let Some(lp) = &slot.loaded {
+                for row in &lp.rows {
+                    out.push(paged_row_to_entity::<T>(&spec, &slot.page_code, row)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Filters rows of entity `T` with a Rust closure predicate.
+    pub fn query<T: XodEntity, F: FnMut(&T) -> bool>(&self, mut pred: F) -> Result<Vec<T>> {
+        let Some(tbl_arc) = self.get_or_hydrate_entity_table::<T>()? else {
+            return Ok(Vec::new());
+        };
+        let encoding = self.options.encoding;
+        let (pages, spec) = {
+            let tbl = tbl_arc.read().unwrap();
+            (tbl.pages.clone(), tbl.spec.clone())
+        };
+
+        let mut out = Vec::new();
+        for page_arc in &pages {
+            self.ensure_page_loaded(page_arc, &spec, encoding)?;
+            let slot = page_arc.read().unwrap();
+            if let Some(lp) = &slot.loaded {
+                for row in &lp.rows {
+                    let item = paged_row_to_entity::<T>(&spec, &slot.page_code, row)?;
+                    if pred(&item) {
+                        out.push(item);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns the first row of entity `T` matching `pred`, stopping as soon as a match is found
+    /// so later pages are never loaded.
+    pub fn find<T: XodEntity, F: FnMut(&T) -> bool>(&self, mut pred: F) -> Result<Option<T>> {
+        let Some(tbl_arc) = self.get_or_hydrate_entity_table::<T>()? else {
+            return Ok(None);
+        };
+        let encoding = self.options.encoding;
+        let (pages, spec) = {
+            let tbl = tbl_arc.read().unwrap();
+            (tbl.pages.clone(), tbl.spec.clone())
+        };
+
+        for page_arc in &pages {
+            self.ensure_page_loaded(page_arc, &spec, encoding)?;
+            let slot = page_arc.read().unwrap();
+            if let Some(lp) = &slot.loaded {
+                for row in &lp.rows {
+                    let item = paged_row_to_entity::<T>(&spec, &slot.page_code, row)?;
+                    if pred(&item) {
+                        return Ok(Some(item));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// O(1) typed row count for entity `T` read from page metadata without loading `.xpag` files.
+    ///
+    /// Returns `0` if the table has not been created yet.
+    pub fn count_entities<T: XodEntity>(&self) -> usize {
+        let tables = self.tables.read().unwrap();
+        let Some(tbl_arc) = tables.get(T::table_name()) else {
+            return 0;
+        };
+        let tbl = tbl_arc.read().unwrap();
+        tbl.pages.iter().map(|p| p.read().unwrap().row_count).sum()
+    }
+
+    /// Number of `.xpag` pages currently loaded in memory across all tables.
+    pub fn pages_loaded(&self) -> usize {
+        let tables = self.tables.read().unwrap();
+        tables
+            .values()
+            .map(|tbl_arc| {
+                let tbl = tbl_arc.read().unwrap();
+                tbl.pages
+                    .iter()
+                    .filter(|p| p.read().unwrap().loaded.is_some())
+                    .count()
+            })
+            .sum()
+    }
+
+    /// Total number of `.xpag` pages tracked for `table`, or `0` if the table does not exist.
+    pub fn table_page_count(&self, table: &str) -> usize {
+        let tables = self.tables.read().unwrap();
+        let Some(tbl_arc) = tables.get(table) else {
+            return 0;
+        };
+        let count = tbl_arc.read().unwrap().pages.len();
+        count
+    }
+
+    fn load_entity_at<T: XodEntity>(
+        &self,
+        page_arc: &Arc<RwLock<PageSlot>>,
+        row_num: u32,
+        spec: &TableSpec,
+        encoding: Encoding,
+    ) -> Result<Option<T>> {
+        // Fast path: page already cached -> shared read lock only.
+        {
+            let slot = page_arc.read().unwrap();
+            if let Some(lp) = &slot.loaded {
+                return match lp.by_num.get(&row_num) {
+                    Some(&idx) => Ok(Some(paged_row_to_entity::<T>(
+                        spec,
+                        &slot.page_code,
+                        &lp.rows[idx],
+                    )?)),
+                    None => Ok(None),
+                };
+            }
+        }
+
+        // Cold page miss: load only this single page.
+        self.ensure_page_loaded(page_arc, spec, encoding)?;
+        let slot = page_arc.read().unwrap();
+        match slot
+            .loaded
+            .as_ref()
+            .and_then(|lp| lp.by_num.get(&row_num).map(|&idx| &lp.rows[idx]))
+        {
+            Some(row) => Ok(Some(paged_row_to_entity::<T>(spec, &slot.page_code, row)?)),
+            None => Ok(None),
+        }
+    }
+
+    fn delete_by_str_pk(&self, tbl_arc: &Arc<RwLock<PagedTable>>, pk: &str) -> Result<usize> {
+        let encoding = self.options.encoding;
+        let mut tbl = tbl_arc.write().unwrap();
+
+        let Some(pk_idx) = tbl.pk_col_idx else {
+            return Ok(0);
+        };
+        let Some(&pk_ipos) = tbl.col_to_index_pos.get(&pk_idx) else {
+            return Ok(0);
+        };
+        let Some(loc) = lookup_pk_loc(&tbl.indexes[pk_ipos], pk)? else {
+            return Ok(0);
+        };
+
+        let page_arc = tbl.pages[loc.page_idx as usize].clone();
+        self.ensure_page_loaded(&page_arc, &tbl.spec, encoding)?;
+
+        let removed = {
+            let mut slot = page_arc.write().unwrap();
+            let page_code = slot.page_code.clone();
+            let Some(lp) = slot.loaded.as_mut() else {
+                return Ok(0);
+            };
+            let Some(rpos) = lp.by_num.remove(&loc.row_num) else {
+                return Ok(0);
+            };
+            let row = lp.rows.remove(rpos);
+            let removed_est = estimate_row_bytes(&tbl.spec, &row.values);
+            for (idx, r) in lp.rows.iter().enumerate().skip(rpos) {
+                lp.by_num.insert(r.row_num, idx);
+            }
+            slot.row_count = lp.rows.len();
+            slot.approx_bytes = slot.approx_bytes.saturating_sub(removed_est);
+            slot.dirty = true;
+            (page_code, row.values)
+        };
+
+        let (page_code, values) = removed;
+        let full_code = format!("{page_code}.r{}", loc.row_num);
+        let record_delta = tbl.has_xidx_on_disk && !tbl.needs_full_xidx_rewrite;
+        let mut deltas = Vec::new();
+        for idx in &mut tbl.indexes {
+            if let Some(val) = values.get(idx.col_idx).and_then(|v| v.as_deref()) {
+                remove_from_bucket(&mut idx.bucket, &idx.col_type, val, loc);
+                if record_delta {
+                    if let Some(nk) = norm_key(&idx.col_type, Some(val), 2)? {
+                        deltas.push(IndexDeltaOp::Remove {
+                            prop: idx.col_name.clone(),
+                            key: nk,
+                            code: full_code.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        tbl.pending_deltas.extend(deltas);
+        tbl.tab_dirty = true;
+        drop(tbl);
+
+        if self.options.durability == DurabilityMode::Immediate {
+            self.flush()?;
+        }
+        Ok(1)
+    }
+
     /// Bulk-inserts `rows` into `table`, splitting pages at `options.page_size_bytes`.
     pub fn insert_batch(
         &self,
@@ -360,12 +932,82 @@ impl<S: StorageBackend + WritableStorage + Send + Sync> PagedEngine<S> {
             return Ok(Vec::new());
         }
         let tbl_arc = self.get_table_arc(table)?;
+        self.insert_batch_inner(&tbl_arc, rows, false)
+    }
+
+    fn insert_batch_inner(
+        &self,
+        tbl_arc: &Arc<RwLock<PagedTable>>,
+        mut rows: Vec<Vec<Option<String>>>,
+        validate_constraints: bool,
+    ) -> Result<Vec<i64>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut tbl = tbl_arc.write().unwrap();
         let page_limit = self.options.page_size_bytes.max(4096);
         let encoding = self.options.encoding;
         let pk_idx = tbl.pk_col_idx;
         let pk_autonum = pk_idx.map(|i| tbl.spec.columns[i].autonumber).unwrap_or(false);
         let pk_is_int = tbl.pk_is_int;
+
+        if validate_constraints {
+            let mut sim_autonum = tbl.autonumber;
+            let mut seen_int: HashMap<usize, HashSet<i64>> = HashMap::new();
+            let mut seen_str: HashMap<usize, HashSet<String>> = HashMap::new();
+
+            for values in &mut rows {
+                if let Some(pi) = pk_idx {
+                    if pk_autonum && pk_is_int {
+                        let existing = values
+                            .get(pi)
+                            .and_then(|v| v.as_deref())
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(0);
+                        if existing <= 0 {
+                            sim_autonum += 1;
+                            values[pi] = Some(sim_autonum.to_string());
+                        } else if existing > sim_autonum {
+                            sim_autonum = existing;
+                        }
+                    }
+                }
+                validate_required(&tbl.spec, values)?;
+                check_unique_constraints(&tbl, values, None)?;
+
+                for (ipos, idx) in tbl.indexes.iter().enumerate() {
+                    let Some(val) = values.get(idx.col_idx).and_then(|v| v.as_deref()) else {
+                        continue;
+                    };
+                    match &idx.bucket {
+                        IndexBucket::IntUnique(_) => {
+                            let v: i64 = val.parse().map_err(|_| XodError::Index {
+                                file: idx.col_name.clone(),
+                                message: format!("invalid int key '{val}'"),
+                            })?;
+                            if !seen_int.entry(ipos).or_default().insert(v) {
+                                return Err(XodError::InvalidDatabase(format!(
+                                    "duplicate unique key '{val}' on column '{}'",
+                                    idx.col_name
+                                )));
+                            }
+                        }
+                        IndexBucket::StrUnique(_) => {
+                            let Some(k) = bucket_str_key(&idx.col_type, val)? else {
+                                continue;
+                            };
+                            if !seen_str.entry(ipos).or_default().insert(k) {
+                                return Err(XodError::InvalidDatabase(format!(
+                                    "duplicate unique key '{val}' on column '{}'",
+                                    idx.col_name
+                                )));
+                            }
+                        }
+                        IndexBucket::IntMulti(_) | IndexBucket::StrMulti(_) => {}
+                    }
+                }
+            }
+        }
 
         // Pre-reserve index capacities to avoid rehash stalls during large bulk loads.
         let add_n = rows.len();
@@ -541,8 +1183,18 @@ impl<S: StorageBackend + WritableStorage + Send + Sync> PagedEngine<S> {
     }
 
     /// Inserts a single row, touching only the last page (or allocating a new page if full).
-    pub fn insert_one(&self, table: &str, mut values: Vec<Option<String>>) -> Result<i64> {
+    pub fn insert_one(&self, table: &str, values: Vec<Option<String>>) -> Result<i64> {
         let tbl_arc = self.get_table_arc(table)?;
+        let (row_id, _) = self.insert_one_inner(&tbl_arc, values, false)?;
+        Ok(row_id)
+    }
+
+    fn insert_one_inner(
+        &self,
+        tbl_arc: &Arc<RwLock<PagedTable>>,
+        mut values: Vec<Option<String>>,
+        validate_constraints: bool,
+    ) -> Result<(i64, String)> {
         let mut tbl = tbl_arc.write().unwrap();
         let page_limit = self.options.page_size_bytes.max(4096);
         let encoding = self.options.encoding;
@@ -551,6 +1203,7 @@ impl<S: StorageBackend + WritableStorage + Send + Sync> PagedEngine<S> {
         let pk_is_int = tbl.pk_is_int;
 
         let mut row_id = 0i64;
+        let mut next_autonumber = tbl.autonumber;
         if let Some(pi) = pk_idx {
             if pk_autonum && pk_is_int {
                 let existing = values
@@ -559,13 +1212,13 @@ impl<S: StorageBackend + WritableStorage + Send + Sync> PagedEngine<S> {
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(0);
                 if existing <= 0 {
-                    tbl.autonumber += 1;
-                    row_id = tbl.autonumber;
+                    next_autonumber += 1;
+                    row_id = next_autonumber;
                     values[pi] = Some(row_id.to_string());
                 } else {
                     row_id = existing;
-                    if existing > tbl.autonumber {
-                        tbl.autonumber = existing;
+                    if existing > next_autonumber {
+                        next_autonumber = existing;
                     }
                 }
             } else if pk_is_int {
@@ -574,11 +1227,17 @@ impl<S: StorageBackend + WritableStorage + Send + Sync> PagedEngine<S> {
                     .and_then(|v| v.as_deref())
                     .and_then(|s| s.parse::<i64>().ok())
                     .unwrap_or(0);
-                if row_id > tbl.autonumber {
-                    tbl.autonumber = row_id;
+                if row_id > next_autonumber {
+                    next_autonumber = row_id;
                 }
             }
         }
+
+        if validate_constraints {
+            validate_required(&tbl.spec, &values)?;
+            check_unique_constraints(&tbl, &values, None)?;
+        }
+        tbl.autonumber = next_autonumber;
 
         let row_est = estimate_row_bytes(&tbl.spec, &values);
 
@@ -666,7 +1325,7 @@ impl<S: StorageBackend + WritableStorage + Send + Sync> PagedEngine<S> {
             self.flush()?;
         }
 
-        Ok(row_id)
+        Ok((row_id, full_code))
     }
 
     /// Flushes all dirty root, page, table manifest, and index changes to storage.
@@ -1363,6 +2022,153 @@ impl<S: StorageBackend + WritableStorage + Send + Sync> PagedEngine<S> {
     }
 }
 
+fn build_table_indexes(
+    spec: &TableSpec,
+) -> (
+    Option<usize>,
+    bool,
+    Vec<ColumnIndex>,
+    HashMap<usize, usize>,
+) {
+    let pk_col_idx = spec.columns.iter().position(|c| c.key);
+    let pk_is_int = pk_col_idx
+        .map(|i| matches!(spec.columns[i].col_type, ColumnType::Int))
+        .unwrap_or(false);
+
+    let mut indexes = Vec::new();
+    let mut col_to_index_pos = HashMap::new();
+    for (i, col) in spec.columns.iter().enumerate() {
+        if col.key || col.unique || col.indexed {
+            let unique = col.key || col.unique;
+            let bucket = match (&col.col_type, unique) {
+                (ColumnType::Int, true) => IndexBucket::IntUnique(HashMap::new()),
+                (ColumnType::Int, false) => IndexBucket::IntMulti(HashMap::new()),
+                (_, true) => IndexBucket::StrUnique(HashMap::new()),
+                (_, false) => IndexBucket::StrMulti(HashMap::new()),
+            };
+            col_to_index_pos.insert(i, indexes.len());
+            indexes.push(ColumnIndex {
+                col_idx: i,
+                col_name: col.name.clone(),
+                col_type: col.col_type.clone(),
+                bucket,
+            });
+        }
+    }
+    (pk_col_idx, pk_is_int, indexes, col_to_index_pos)
+}
+
+fn entity_to_values<T: XodEntity>(spec: &TableSpec, entity: &T) -> Vec<Option<String>> {
+    let map = entity.to_fields();
+    spec.columns
+        .iter()
+        .map(|col| map.get(&col.name).cloned().flatten())
+        .collect()
+}
+
+fn paged_row_to_entity<T: XodEntity>(
+    spec: &TableSpec,
+    page_code: &str,
+    row: &PagedRow,
+) -> Result<T> {
+    let mut fields = Vec::with_capacity(spec.columns.len());
+    for (col, val) in spec.columns.iter().zip(row.values.iter()) {
+        let fv = match val {
+            Some(s) => FieldValue::Scalar(s.clone()),
+            None => FieldValue::Null,
+        };
+        fields.push((col.name.clone(), fv));
+    }
+    let decoded = Row {
+        code: format!("{page_code}.r{}", row.row_num),
+        element: spec.entity_name.clone(),
+        attrs: Vec::new(),
+        fields,
+    };
+    T::from_row(&decoded)
+}
+
+fn validate_required(spec: &TableSpec, values: &[Option<String>]) -> Result<()> {
+    for (col, val) in spec.columns.iter().zip(values.iter()) {
+        if col.required && val.as_deref().map_or(true, str::is_empty) {
+            return Err(XodError::InvalidDatabase(format!(
+                "[Required] violation: {}.{} cannot be null or empty",
+                spec.table_name, col.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn bucket_str_key(col_type: &ColumnType, val: &str) -> Result<Option<String>> {
+    if matches!(col_type, ColumnType::Text | ColumnType::Uuid) {
+        Ok(Some(val.to_string()))
+    } else {
+        norm_key(col_type, Some(val), 2)
+    }
+}
+
+fn lookup_pk_loc(idx: &ColumnIndex, pk: &str) -> Result<Option<RowLoc>> {
+    match &idx.bucket {
+        IndexBucket::IntUnique(map) => {
+            let Ok(v) = pk.parse::<i64>() else {
+                return Ok(None);
+            };
+            Ok(map.get(&v).copied())
+        }
+        IndexBucket::StrUnique(map) => {
+            let Some(k) = bucket_str_key(&idx.col_type, pk)? else {
+                return Ok(None);
+            };
+            Ok(map.get(&k).copied())
+        }
+        IndexBucket::IntMulti(_) | IndexBucket::StrMulti(_) => Ok(None),
+    }
+}
+
+fn check_unique_constraints(
+    tbl: &PagedTable,
+    values: &[Option<String>],
+    ignore_loc: Option<RowLoc>,
+) -> Result<()> {
+    for idx in &tbl.indexes {
+        let Some(val) = values.get(idx.col_idx).and_then(|v| v.as_deref()) else {
+            continue;
+        };
+        match &idx.bucket {
+            IndexBucket::IntUnique(map) => {
+                let v: i64 = val.parse().map_err(|_| XodError::Index {
+                    file: idx.col_name.clone(),
+                    message: format!("invalid int key '{val}'"),
+                })?;
+                if let Some(&existing) = map.get(&v) {
+                    if Some(existing) != ignore_loc {
+                        return Err(XodError::InvalidDatabase(format!(
+                            "duplicate unique key '{val}' on column '{}'",
+                            idx.col_name
+                        )));
+                    }
+                }
+            }
+            IndexBucket::StrUnique(map) => {
+                let Some(k) = bucket_str_key(&idx.col_type, val)? else {
+                    continue;
+                };
+                if let Some(&existing) = map.get(&k) {
+                    if Some(existing) != ignore_loc {
+                        return Err(XodError::InvalidDatabase(format!(
+                            "duplicate unique key '{val}' on column '{}'",
+                            idx.col_name
+                        )));
+                    }
+                }
+            }
+            IndexBucket::IntMulti(_) | IndexBucket::StrMulti(_) => {}
+        }
+    }
+    Ok(())
+}
+
 fn col_type_manifest_name(ct: &ColumnType) -> String {
     match ct {
         ColumnType::Int => "int64".to_string(),
@@ -1416,10 +2222,8 @@ fn insert_into_bucket(
             map.entry(v).or_default().push(loc);
         }
         IndexBucket::StrUnique(map) => {
-            let k = if matches!(col_type, ColumnType::Text | ColumnType::Uuid) {
-                val.to_string()
-            } else {
-                norm_key(col_type, Some(val), 2)?.unwrap_or_default()
+            let Some(k) = bucket_str_key(col_type, val)? else {
+                return Ok(());
             };
             if map.insert(k, loc).is_some() {
                 return Err(XodError::InvalidDatabase(format!(
@@ -1428,10 +2232,8 @@ fn insert_into_bucket(
             }
         }
         IndexBucket::StrMulti(map) => {
-            let k = if matches!(col_type, ColumnType::Text | ColumnType::Uuid) {
-                val.to_string()
-            } else {
-                norm_key(col_type, Some(val), 2)?.unwrap_or_default()
+            let Some(k) = bucket_str_key(col_type, val)? else {
+                return Ok(());
             };
             map.entry(k).or_default().push(loc);
         }
