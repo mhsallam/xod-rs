@@ -185,8 +185,26 @@ pub struct RecoveryReport {
     pub removed_orphans: usize,
 }
 
+/// Returns `true` if `file_name` is an atomic-write `.tmp` file whose target (before `.tmp`)
+/// is a XOD database or journal file. Unrelated user files (such as `notes.txt.tmp`) return `false`.
+fn is_database_tmp_file(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    let Some(target) = lower.strip_suffix(".tmp") else {
+        return false;
+    };
+    let has_named_ext = |ext: &str| target.len() > ext.len() && target.ends_with(ext);
+    target == WAL_FILE
+        || target == PWLOG_FILE
+        || has_named_ext(".xod")
+        || has_named_ext(".xodj")
+        || has_named_ext(".xodb")
+        || has_named_ext(".xtab")
+        || has_named_ext(".xpag")
+        || has_named_ext(".xidx")
+}
+
 /// Recovers an interrupted `transaction.xwal` or `password.xpwlog` on `storage`, restoring
-/// the database cleanly to its last committed state.
+/// the database cleanly to its last committed state and removing leftover database `.tmp` files.
 pub fn recover_storage<S: StorageBackend + WritableStorage>(storage: &mut S) -> Result<RecoveryReport> {
     let mut report = RecoveryReport::default();
 
@@ -216,6 +234,13 @@ pub fn recover_storage<S: StorageBackend + WritableStorage>(storage: &mut S) -> 
             report.recovered_wal = true;
         } else {
             report.recovered_pwlog = true;
+        }
+    }
+
+    for file in storage.list_files()? {
+        if is_database_tmp_file(&file) {
+            storage.remove_file(&file)?;
+            report.removed_orphans += 1;
         }
     }
 
@@ -278,11 +303,14 @@ pub struct XodEngine<S: StorageBackend + WritableStorage> {
 impl<S: StorageBackend + WritableStorage> XodEngine<S> {
     /// Opens an existing database or creates a new one if none exists in `storage`.
     pub fn open_or_create(mut storage: S, options: EngineOptions) -> Result<Self> {
-        if options.auto_recover
-            && (storage.exists(WAL_FILE) || storage.exists(PWLOG_FILE))
-        {
+        let has_journal = storage.exists(WAL_FILE) || storage.exists(PWLOG_FILE);
+        let has_db_tmp = storage
+            .list_files()?
+            .iter()
+            .any(|f| is_database_tmp_file(f));
+        if options.auto_recover && (has_journal || has_db_tmp) {
             recover_storage(&mut storage)?;
-        } else if storage.exists(WAL_FILE) || storage.exists(PWLOG_FILE) {
+        } else if has_journal {
             return Err(XodError::RecoveryRequired(
                 "unrecovered journal present; call recover_storage() first".to_string(),
             ));
@@ -1988,4 +2016,102 @@ fn set_element_scalar(ent: &mut Element, col: &str, val: Option<&str>) {
         None => fe.set_attr("nil", "true"),
     }
     ent.children.push(fe);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_database_tmp_file_matches_only_xod_targets() {
+        for expected_yes in [
+            "app.xod.tmp",
+            "app.xodj.tmp",
+            "app.xodb.tmp",
+            "App.User.xtab.tmp",
+            "p00010001.xpag.tmp",
+            "App.User.xidx.tmp",
+            "transaction.xwal.tmp",
+            "password.xpwlog.tmp",
+            "APP.XOD.TMP",
+            "TRANSACTION.XWAL.TMP",
+        ] {
+            assert!(
+                is_database_tmp_file(expected_yes),
+                "expected '{expected_yes}' to match database tmp filter"
+            );
+        }
+
+        for expected_no in [
+            "notes.txt.tmp",
+            "report.csv.tmp",
+            "scratch.tmp",
+            ".tmp",
+            ".xod.tmp",
+            "app.xod.tmp.tmp",
+            "app.xod",
+            "p00010001.xpag",
+            "notes.txt",
+        ] {
+            assert!(
+                !is_database_tmp_file(expected_no),
+                "expected '{expected_no}' NOT to match database tmp filter"
+            );
+        }
+    }
+
+    #[test]
+    fn recover_storage_removes_db_tmp_orphans_and_preserves_user_files() {
+        let mut mem = MemoryStorage::new();
+        mem.write_file("app.xod", br#"<Database Format="xml" Version="2.2" />"#)
+            .unwrap();
+        // Leftover atomic-write DB .tmp files
+        let db_tmps = [
+            "app.xod.tmp",
+            "app.xodj.tmp",
+            "app.xodb.tmp",
+            "App.User.xtab.tmp",
+            "p00010001.xpag.tmp",
+            "App.User.xidx.tmp",
+            "transaction.xwal.tmp",
+            "password.xpwlog.tmp",
+        ];
+        for f in db_tmps {
+            mem.write_file(f, b"partial").unwrap();
+        }
+        // Unrelated user files that must stay untouched
+        let user_files = ["notes.txt.tmp", "report.csv.tmp", "readme.txt"];
+        for f in user_files {
+            mem.write_file(f, b"keep me").unwrap();
+        }
+
+        let report = recover_storage(&mut mem).unwrap();
+        assert!(!report.recovered_wal);
+        assert!(!report.recovered_pwlog);
+        assert_eq!(report.restored_files, 0);
+        assert_eq!(report.removed_orphans, db_tmps.len());
+
+        for f in db_tmps {
+            assert!(!mem.exists(f), "expected orphan '{f}' to be removed");
+        }
+        for f in user_files {
+            assert!(mem.exists(f), "expected user file '{f}' to be preserved");
+            assert_eq!(mem.read_file(f).unwrap(), b"keep me");
+        }
+        assert!(mem.exists("app.xod"));
+    }
+
+    #[test]
+    fn open_or_create_with_auto_recover_cleans_db_tmp_orphans() {
+        let mut mem = MemoryStorage::new();
+        mem.write_file("app.xod", br#"<Database Format="xml" Version="2.2" />"#)
+            .unwrap();
+        mem.write_file("p00010001.xpag.tmp", b"cut short").unwrap();
+        mem.write_file("notes.txt.tmp", b"user temp").unwrap();
+
+        let eng = XodEngine::open_or_create(mem, EngineOptions::default()).unwrap();
+        assert!(!eng.storage().exists("p00010001.xpag.tmp"));
+        assert!(eng.storage().exists("notes.txt.tmp"));
+        assert_eq!(eng.storage().read_file("notes.txt.tmp").unwrap(), b"user temp");
+    }
 }

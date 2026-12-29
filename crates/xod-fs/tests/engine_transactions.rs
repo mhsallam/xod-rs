@@ -773,3 +773,66 @@ fn fs_lock_acquires_over_stale_lock_file_from_dead_process() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn fs_recover_storage_cleans_db_tmp_orphans_and_preserves_user_tmp_files() {
+    let tmp = std::env::temp_dir().join("xod_rs_orphan_tmp_recovery_test");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // Create a valid database on disk
+    {
+        let mut eng = XodEngine::open_or_create(
+            FsStorage::new(&tmp).with_sync(true),
+            EngineOptions {
+                db_name: "app".to_string(),
+                encoding: Encoding::Xml,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        eng.register_table(TableSpec {
+            table_name: "App.Note".to_string(),
+            entity_name: "Note".to_string(),
+            columns: vec![
+                ColumnSpec::new("Id", ColumnType::Int).key().autonumber(),
+                ColumnSpec::new("Title", ColumnType::Text).required(),
+            ],
+            cascades: vec![],
+        })
+        .unwrap();
+        eng.insert_raw("Note", fields(&[("Title", Some("hello"))]))
+            .unwrap();
+    }
+
+    // Drop leftover atomic-write database `.tmp` files and unrelated user `.tmp` files
+    let db_orphans = [
+        "app.xod.tmp",
+        "App.Note.xtab.tmp",
+        "p00010001.xpag.tmp",
+        "App.Note.xidx.tmp",
+        "transaction.xwal.tmp",
+        "password.xpwlog.tmp",
+    ];
+    for f in db_orphans {
+        fs::write(tmp.join(f), b"partial atomic write").unwrap();
+    }
+    fs::write(tmp.join("notes.txt.tmp"), b"keep user draft").unwrap();
+
+    let mut storage = FsStorage::new(&tmp).with_sync(true);
+    let report = recover_storage(&mut storage).unwrap();
+    assert_eq!(report.removed_orphans, db_orphans.len());
+
+    for f in db_orphans {
+        assert!(!tmp.join(f).exists(), "orphan '{f}' should have been removed");
+    }
+    assert!(tmp.join("notes.txt.tmp").exists(), "notes.txt.tmp must be preserved");
+    assert_eq!(fs::read(tmp.join("notes.txt.tmp")).unwrap(), b"keep user draft");
+
+    // Database still opens and verifies cleanly
+    let db = open_dir(&tmp, OpenOptions::default()).unwrap();
+    assert_eq!(db.tables["App.Note"].rows.len(), 1);
+    assert!(db.verify_indexes(None).is_ok());
+
+    let _ = fs::remove_dir_all(&tmp);
+}

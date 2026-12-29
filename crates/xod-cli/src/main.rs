@@ -76,7 +76,19 @@ fn read_password_from_stdin() -> Result<String, String> {
     io::stdin()
         .read_to_string(&mut buf)
         .map_err(|e| format!("failed reading password from stdin: {e}"))?;
-    Ok(buf.trim_end_matches(&['\r', '\n'][..]).to_string())
+    let trimmed = buf
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&buf)
+        .trim_end_matches(&['\r', '\n'][..]);
+    Ok(trimmed.to_string())
+}
+
+fn check_single_password_source(already_set: bool) -> Result<(), &'static str> {
+    if already_set {
+        Err("specify only one of --password, --password-env, or --password-stdin")
+    } else {
+        Ok(())
+    }
 }
 
 fn main() -> ExitCode {
@@ -243,11 +255,27 @@ fn main() -> ExitCode {
         let mut j = 2;
         while j < args.len() {
             match args[j].as_str() {
-                "--password" | "--old" if j + 1 < args.len() => {
+                "--password" | "--old" => {
+                    if let Err(e) = check_single_password_source(pw.is_some()) {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                    if j + 1 >= args.len() {
+                        eprintln!("error: {} requires a value", args[j]);
+                        return ExitCode::from(2);
+                    }
                     pw = Some(args[j + 1].clone());
                     j += 2;
                 }
-                "--password-env" if j + 1 < args.len() => {
+                "--password-env" => {
+                    if let Err(e) = check_single_password_source(pw.is_some()) {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                    if j + 1 >= args.len() {
+                        eprintln!("error: --password-env requires a variable name");
+                        return ExitCode::from(2);
+                    }
                     match read_password_from_env(&args[j + 1]) {
                         Ok(v) => pw = Some(v),
                         Err(e) => {
@@ -258,6 +286,10 @@ fn main() -> ExitCode {
                     j += 2;
                 }
                 "--password-stdin" => {
+                    if let Err(e) = check_single_password_source(pw.is_some()) {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
                     match read_password_from_stdin() {
                         Ok(v) => pw = Some(v),
                         Err(e) => {
@@ -267,11 +299,19 @@ fn main() -> ExitCode {
                     }
                     j += 1;
                 }
-                "--new" if j + 1 < args.len() => {
+                "--new" => {
+                    if j + 1 >= args.len() {
+                        eprintln!("error: --new requires a value");
+                        return ExitCode::from(2);
+                    }
                     new_pw = Some(args[j + 1].clone());
                     j += 2;
                 }
-                "--app-key" if j + 1 < args.len() => {
+                "--app-key" => {
+                    if j + 1 >= args.len() {
+                        eprintln!("error: --app-key requires a value");
+                        return ExitCode::from(2);
+                    }
                     app_key = Some(args[j + 1].clone());
                     j += 2;
                 }
@@ -282,7 +322,11 @@ fn main() -> ExitCode {
             }
         }
 
-        if cmd == "secure" && pw.as_deref().unwrap_or("").is_empty() && new_pw.is_none() {
+        if cmd == "secure" && pw.is_some() && new_pw.is_some() {
+            eprintln!("error: specify only one password option for secure");
+            return ExitCode::from(2);
+        }
+        if cmd == "secure" && pw.as_deref().unwrap_or("").is_empty() && new_pw.as_deref().unwrap_or("").is_empty() {
             eprintln!("error: secure requires --password, --password-env, or --password-stdin");
             return ExitCode::from(2);
         }
@@ -408,6 +452,10 @@ fn main() -> ExitCode {
     while i < args.len() {
         match args[i].as_str() {
             "--password" => {
+                if let Err(e) = check_single_password_source(password.is_some()) {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
                 i += 1;
                 if i >= args.len() {
                     eprintln!("error: --password requires a value");
@@ -416,6 +464,10 @@ fn main() -> ExitCode {
                 password = Some(args[i].clone());
             }
             "--password-env" => {
+                if let Err(e) = check_single_password_source(password.is_some()) {
+                    eprintln!("error: {e}");
+                    return ExitCode::from(2);
+                }
                 i += 1;
                 if i >= args.len() {
                     eprintln!("error: --password-env requires a variable name");
@@ -429,13 +481,19 @@ fn main() -> ExitCode {
                     }
                 }
             }
-            "--password-stdin" => match read_password_from_stdin() {
-                Ok(v) => password = Some(v),
-                Err(e) => {
+            "--password-stdin" => {
+                if let Err(e) = check_single_password_source(password.is_some()) {
                     eprintln!("error: {e}");
                     return ExitCode::from(2);
                 }
-            },
+                match read_password_from_stdin() {
+                    Ok(v) => password = Some(v),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "--app-key" => {
                 i += 1;
                 if i >= args.len() {

@@ -271,7 +271,7 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>, SqlError> {
         // Bracketed identifier [Name] vs subscript [
         if b == b'[' {
             let is_subscript = tokens.last().is_some_and(|prev| {
-                matches!(prev.kind, TokenKind::QuotedName)
+                matches!(prev.kind, TokenKind::QuotedName | TokenKind::Parameter)
                     || (prev.kind == TokenKind::Word && !is_reserved(&prev.text))
                     || prev.is_sym(")")
                     || prev.is_sym("]")
@@ -447,5 +447,70 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>, SqlError> {
             line,
             col,
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kinds_and_texts(sql: &str) -> Vec<(TokenKind, String)> {
+        tokenize(sql)
+            .unwrap()
+            .into_iter()
+            .filter(|t| t.kind != TokenKind::End)
+            .map(|t| (t.kind, t.text))
+            .collect()
+    }
+
+    #[test]
+    fn parameter_followed_by_bracket_lexes_as_subscript() {
+        assert_eq!(
+            kinds_and_texts("SELECT ?['key'] AS alias FROM T"),
+            vec![
+                (TokenKind::Word, "SELECT".to_string()),
+                (TokenKind::Parameter, String::new()),
+                (TokenKind::Symbol, "[".to_string()),
+                (TokenKind::String, "key".to_string()),
+                (TokenKind::Symbol, "]".to_string()),
+                (TokenKind::Word, "AS".to_string()),
+                (TokenKind::Word, "alias".to_string()),
+                (TokenKind::Word, "FROM".to_string()),
+                (TokenKind::Word, "T".to_string()),
+            ]
+        );
+
+        assert_eq!(
+            kinds_and_texts("SELECT @m['key'] FROM T"),
+            vec![
+                (TokenKind::Word, "SELECT".to_string()),
+                (TokenKind::Parameter, "m".to_string()),
+                (TokenKind::Symbol, "[".to_string()),
+                (TokenKind::String, "key".to_string()),
+                (TokenKind::Symbol, "]".to_string()),
+                (TokenKind::Word, "FROM".to_string()),
+                (TokenKind::Word, "T".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn bracketed_identifiers_and_column_subscripts_remain_intact() {
+        assert_eq!(
+            kinds_and_texts("SELECT [Order], Props['color'] AS [My Color] FROM [Table]"),
+            vec![
+                (TokenKind::Word, "SELECT".to_string()),
+                (TokenKind::QuotedName, "Order".to_string()),
+                (TokenKind::Symbol, ",".to_string()),
+                (TokenKind::Word, "Props".to_string()),
+                (TokenKind::Symbol, "[".to_string()),
+                (TokenKind::String, "color".to_string()),
+                (TokenKind::Symbol, "]".to_string()),
+                (TokenKind::Word, "AS".to_string()),
+                (TokenKind::QuotedName, "My Color".to_string()),
+                (TokenKind::Word, "FROM".to_string()),
+                (TokenKind::QuotedName, "Table".to_string()),
+            ]
+        );
     }
 }

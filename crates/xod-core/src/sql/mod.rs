@@ -154,12 +154,25 @@ fn json_to_sql_value(v: &JsonValue) -> Result<SqlValue, SqlError> {
 pub struct QueryOptions<'a> {
     pub schema: Option<&'a DatabaseSqlSchema>,
     pub params: SqlParams,
-    /// Optional clock for `CURRENT_DATE` and `CURRENT_TIMESTAMP` (defaults to current UTC time on native).
+    /// Optional clock for `CURRENT_DATE` and `CURRENT_TIMESTAMP` (defaults to current UTC time).
     pub now_utc: Option<SqlTimestampTz>,
 }
 
-/// Returns the current UTC timestamp (using `SystemTime` on native targets, Unix epoch on wasm32
-/// unless overridden via `QueryOptions::now_utc`).
+/// Converts milliseconds since Unix epoch (`1970-01-01T00:00:00Z`) into a UTC `SqlTimestampTz`.
+#[cfg(any(target_arch = "wasm32", test))]
+fn utc_from_unix_millis(ms: f64) -> SqlTimestampTz {
+    const DAYS_TO_1970: i64 = 719_162;
+    const TICKS_PER_MILLISECOND: i64 = 10_000;
+    let ms_i64 = if ms.is_finite() { ms.trunc() as i64 } else { 0 };
+    let ticks = DAYS_TO_1970 * TICKS_PER_DAY + ms_i64.saturating_mul(TICKS_PER_MILLISECOND);
+    SqlTimestampTz {
+        utc_ticks: ticks,
+        offset_minutes: 0,
+    }
+}
+
+/// Returns the current UTC timestamp (using `SystemTime` on native targets and `js_sys::Date::now()`
+/// on `wasm32`, unless overridden via `QueryOptions::now_utc`).
 pub fn default_now_utc() -> SqlTimestampTz {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -178,11 +191,7 @@ pub fn default_now_utc() -> SqlTimestampTz {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        const DAYS_TO_1970: i64 = 719_162;
-        SqlTimestampTz {
-            utc_ticks: DAYS_TO_1970 * TICKS_PER_DAY,
-            offset_minutes: 0,
-        }
+        utc_from_unix_millis(js_sys::Date::now())
     }
 }
 
@@ -255,4 +264,122 @@ pub fn execute_sql_with_options(
         )));
     }
     eval::execute_query_with_options(db, &query, options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::database::OpenOptions;
+    use crate::storage::{MemoryStorage, WritableStorage};
+
+    fn sample_map_db() -> Database {
+        let mut mem = MemoryStorage::new();
+        mem.write_file(
+            "app.xod",
+            br#"<Database Format="xml" Version="2.2"></Database>"#,
+        )
+        .unwrap();
+        mem.write_file(
+            "App.Item.xtab",
+            br#"<Table>
+                <Schema>
+                    <Column name="Id" type="int64" key="true" />
+                    <Column name="Order" type="text" />
+                    <Column name="Meta" type="map" />
+                </Schema>
+                <Pages><Page file="p00010001.xpag" count="1" /></Pages>
+            </Table>"#,
+        )
+        .unwrap();
+        mem.write_file(
+            "p00010001.xpag",
+            br#"<TablePage><Rows>
+                <Row code="r1">
+                    <Item>
+                        <Id>1</Id>
+                        <Order>first</Order>
+                        <Meta collType="dictionary">
+                            <Entry key="color">blue</Entry>
+                        </Meta>
+                    </Item>
+                </Row>
+            </Rows></TablePage>"#,
+        )
+        .unwrap();
+        Database::open(&mem, OpenOptions::default()).unwrap()
+    }
+
+    #[test]
+    fn parameter_subscripts_work_with_positional_named_and_aliases() {
+        let db = sample_map_db();
+        let mut map = BTreeMap::new();
+        map.insert("a".to_string(), Some("alpha".to_string()));
+        map.insert("key".to_string(), Some("blue".to_string()));
+        map.insert("empty".to_string(), None);
+
+        // Positional parameter subscript with explicit alias + bracketed identifiers + map column subscript
+        let opts = QueryOptions {
+            params: SqlParams::new()
+                .with_positional(SqlValue::Map(map.clone()))
+                .with_named("m", SqlValue::Map(map.clone())),
+            ..Default::default()
+        };
+        let res = execute_sql_with_options(
+            &db,
+            "SELECT ?['a'] AS alias, @m['key'] AS [Named Key], [Order], Meta['color'] AS col_val FROM [Item] WHERE Meta['color'] = @m['key']",
+            opts,
+        )
+        .unwrap();
+
+        assert_eq!(res.columns.len(), 4);
+        assert_eq!(res.columns[0].name, "alias");
+        assert_eq!(res.columns[1].name, "Named Key");
+        assert_eq!(res.columns[2].name, "Order");
+        assert_eq!(res.columns[3].name, "col_val");
+        assert_eq!(res.rows.len(), 1);
+        assert_eq!(res.rows[0][0].to_json(), json!("alpha"));
+        assert_eq!(res.rows[0][1].to_json(), json!("blue"));
+        assert_eq!(res.rows[0][2].to_json(), json!("first"));
+        assert_eq!(res.rows[0][3].to_json(), json!("blue"));
+
+        // Positional map subscripted by positional key parameter, plus missing/null key lookup
+        let opts2 = QueryOptions {
+            params: SqlParams::new()
+                .with_positional(SqlValue::Map(map.clone()))
+                .with_positional(SqlValue::Text("a".to_string()))
+                .with_named("m", SqlValue::Map(map)),
+            ..Default::default()
+        };
+        let res2 = execute_sql_with_options(
+            &db,
+            "SELECT ?[?] AS dyn_val, @m['missing'] AS miss, @m['empty'] AS nil_val FROM Item",
+            opts2,
+        )
+        .unwrap();
+        assert_eq!(res2.rows[0][0].to_json(), json!("alpha"));
+        assert!(res2.rows[0][1].is_null());
+        assert!(res2.rows[0][2].is_null());
+
+        // Non-map parameter subscript produces XQ005 type error
+        let bad_opts = QueryOptions {
+            params: SqlParams::new().with_positional(SqlValue::Integer(42)),
+            ..Default::default()
+        };
+        let err = execute_sql_with_options(&db, "SELECT ?['a'] FROM Item", bad_opts).unwrap_err();
+        assert_eq!(err.code, "XQ005");
+    }
+
+    #[test]
+    fn utc_from_unix_millis_converts_epoch_and_timestamps_accurately() {
+        let epoch = utc_from_unix_millis(0.0);
+        assert_eq!(epoch.to_string(), "1970-01-01T00:00:00.0000000+00:00");
+
+        // 2023-11-14T22:13:20.500Z = 1_700_000_000_500 ms
+        let ts = utc_from_unix_millis(1_700_000_000_500.0);
+        assert_eq!(ts.to_string(), "2023-11-14T22:13:20.5000000+00:00");
+
+        // Non-finite fallback returns Unix epoch cleanly
+        let nan_ts = utc_from_unix_millis(f64::NAN);
+        assert_eq!(nan_ts.to_string(), "1970-01-01T00:00:00.0000000+00:00");
+    }
 }
