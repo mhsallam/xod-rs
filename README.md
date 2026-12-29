@@ -21,7 +21,7 @@ A database written by .NET opens directly in Rust, the `xod` CLI, or a browser t
 | Crate | Purpose | Targets |
 | :--- | :--- | :--- |
 | **`xod-core`** | XML/JSON/Binary codecs, `XIDX2` index reader & delta writer, SQL engine (`@param`/`?`, `EXPLAIN`, index pushdown), AES-256-GCM crypto, `define_xod_entity!`, transactional `XodEngine` (`.xwal` recovery, cascades, constraints), lazy concurrent `PagedEngine`, `LazyDatabase`, and `.xodx` archive support | Native & `wasm32` |
-| **`xod-fs`** | Local filesystem storage (`FsStorage`), exclusive cross-process file locking (`FsLock`), backup/restore, and `.xodx` pack/unpack helpers | Native |
+| **`xod-fs`** | High-level `XodContext` & `XodPagedContext`, local filesystem storage (`FsStorage`), exclusive cross-process file locking (`FsLock`), backup/restore, and `.xodx` pack/unpack helpers | Native |
 | **`xod-wasm`** | Lean `wasm-bindgen` browser bridge (`WasmDatabase`) built without write/compressor bloat | `wasm32-unknown-unknown` |
 | **`xod-cli`** | Standalone **`xod`** binary: `stats`, `verify`, `query`, `convert`, `secure`, `loose`, `change-password`, `compact`, `recover`, `backup`, `pack`, `unpack`, `bench` | Native |
 
@@ -54,7 +54,7 @@ let sa = db.query::<Customer, _>(|c| c.country == "SA")?;
 let rows = db.sql("SELECT Name, Email FROM \"Shop.Customer\" WHERE Country = 'SA'")??;
 ```
 
-For large multi-hundred-megabyte workloads with many concurrent readers, `PagedEngine` opens a database by reading only its root file, `.xtab` manifests, and `XIDX2` indexes, loading individual `.xpag` pages lazily behind per-page `RwLock`s.
+For large multi-hundred-megabyte workloads with many concurrent readers, `XodPagedContext` / `PagedEngine` opens a database by reading only its root file, `.xtab` manifests, and `XIDX2` indexes, loading individual `.xpag` pages lazily behind per-page `RwLock`s with the same typed `XodEntity` API.
 
 ## Standalone `xod` CLI
 
