@@ -332,7 +332,7 @@ impl Database {
             decoded_all.push((table_name, pages, page_metas, manifest, decoded_rows));
         }
         for ((table_name, pages, page_metas, manifest, decoded_rows), (_, code_to_index)) in
-            decoded_all.into_iter().zip(table_code_maps.into_iter())
+            decoded_all.into_iter().zip(table_code_maps)
         {
             tables.insert(
                 table_name.clone(),

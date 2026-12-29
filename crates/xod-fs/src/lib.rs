@@ -1,5 +1,5 @@
 use std::fs::{self, OpenOptions as FsOpenOptions};
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 
@@ -145,12 +145,13 @@ impl WritableStorage for FsStorage {
     }
 }
 
-/// Exclusive cross-process advisory lock over a XOD database directory (`xod.lock`).
+/// Exclusive cross-process OS file lock over a XOD database directory (`xod.lock`).
 ///
-/// Acquires the lock atomically using `create_new(true)` and releases it automatically on drop.
+/// Uses non-blocking OS locks (`flock` on Unix, `LockFileEx` on Windows) so a crashed process
+/// releases the lock automatically at the kernel level without leaving a stale lock file behind.
 #[derive(Debug)]
 pub struct FsLock {
-    lock_path: PathBuf,
+    file: fs::File,
 }
 
 impl FsLock {
@@ -162,22 +163,30 @@ impl FsLock {
             message: e.to_string(),
         })?;
         let lock_path = dir.join("xod.lock");
-        let mut f = FsOpenOptions::new()
+        let mut file = FsOpenOptions::new()
+            .read(true)
             .write(true)
-            .create_new(true)
+            .create(true)
+            .truncate(false)
             .open(&lock_path)
             .map_err(|e| XodError::Storage {
                 file: lock_path.display().to_string(),
-                message: format!("database is locked by another writer ({e})"),
+                message: format!("failed opening lock file ({e})"),
             })?;
-        let _ = writeln!(f, "pid={}", std::process::id());
-        Ok(Self { lock_path })
+        fs4::FileExt::try_lock(&file).map_err(|e| XodError::Storage {
+            file: lock_path.display().to_string(),
+            message: format!("database is locked by another writer ({e})"),
+        })?;
+        let _ = file.set_len(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        let _ = writeln!(file, "pid={}", std::process::id());
+        Ok(Self { file })
     }
 }
 
 impl Drop for FsLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.lock_path);
+        let _ = fs4::FileExt::unlock(&self.file);
     }
 }
 

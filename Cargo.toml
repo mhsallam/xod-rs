@@ -20,6 +20,8 @@ aes-gcm = { version = "0.10", default-features = false, features = ["aes", "allo
 base64 = "0.22"
 brotli = { version = "7.0", default-features = false, features = ["std"] }
 brotli-decompressor = "4.0"
+fs4 = "1.1"
+getrandom = { version = "0.2", features = ["js"] }
 hmac = "0.12"
 md-5 = "0.10"
 memchr = "2.7"

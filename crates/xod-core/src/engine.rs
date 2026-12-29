@@ -145,8 +145,9 @@ pub struct EngineOptions {
     pub password: Option<String>,
     pub application_key: Option<String>,
     pub auto_recover: bool,
-    /// Optional deterministic entropy seed (useful for reproducible tests).
-    pub entropy_seed: u64,
+    /// Optional deterministic entropy seed for reproducible tests.
+    /// When `None` (default), keys, salts, nonces, and UUIDs come from the OS / WebCrypto CSPRNG.
+    pub entropy_seed: Option<u64>,
 }
 
 impl Default for EngineOptions {
@@ -159,7 +160,7 @@ impl Default for EngineOptions {
             password: None,
             application_key: None,
             auto_recover: true,
-            entropy_seed: 0x584f_4452_535f_3031,
+            entropy_seed: None,
         }
     }
 }
@@ -854,7 +855,7 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
                         fields.insert(col.name.clone(), Some(next_id.to_string()));
                     }
                     ColumnType::Uuid => {
-                        let uuid = self.next_uuid_v4();
+                        let uuid = self.next_uuid_v4()?;
                         fields.insert(col.name.clone(), Some(uuid));
                     }
                     _ => {}
@@ -885,7 +886,7 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
                         let dk = self.data_key.ok_or_else(|| {
                             XodError::Crypto("no PropertyKey available for AES256 column".to_string())
                         })?;
-                        let nonce = self.next_nonce12();
+                        let nonce = self.next_nonce12()?;
                         encrypt_property_aes256k(plain, &dk, nonce)?
                     }
                 };
@@ -1063,7 +1064,7 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
                             let dk = self.data_key.ok_or_else(|| {
                                 XodError::Crypto("no PropertyKey available".to_string())
                             })?;
-                            let nonce = self.next_nonce12();
+                            let nonce = self.next_nonce12()?;
                             encrypt_property_aes256k(plain, &dk, nonce)?
                         }
                     };
@@ -1379,6 +1380,16 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
     /// Changes (or adds / removes) the database password crash-safely via `password.xpwlog`,
     /// re-encrypting every database file and re-wrapping `<PropertyKey>` if present.
     pub fn change_password(&mut self, new_password: Option<String>) -> Result<()> {
+        if self.data_key.is_some()
+            && new_password.is_none()
+            && self.options.application_key.is_none()
+        {
+            return Err(XodError::Crypto(
+                "cannot remove database password while AES256-encrypted properties exist without an application_key"
+                    .to_string(),
+            ));
+        }
+
         // Flush any pending changes under the current password first.
         self.flush()?;
 
@@ -1422,14 +1433,17 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
 
         // 2. If a PropertyKey is protected by the database password, re-wrap it under the new secret.
         if let Some(dk) = self.data_key {
-            let salt = self.next_salt16();
-            let nonce = self.next_nonce12();
+            let salt = self.next_salt16()?;
+            let nonce = self.next_nonce12()?;
             let (protector, secret) = if let Some(ref npw) = new_password {
                 ("password", password_passphrase(npw))
             } else if let Some(ref ak) = self.options.application_key {
                 ("application", ak.clone())
             } else {
-                ("application", "xod-rs-default-key".to_string())
+                return Err(XodError::Crypto(
+                    "cannot remove database password while AES256-encrypted properties exist without an application_key"
+                        .to_string(),
+                ));
             };
             let (salt_b64, wrapped_b64) = wrap_property_key(&dk, &secret, salt, nonce)?;
             self.state
@@ -1452,8 +1466,8 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
         // 3. Re-encrypt (or write plain) all files
         for (name, plain) in plain_files {
             let out_bytes = if let Some(ref npw) = new_password {
-                let salt = self.next_salt16();
-                let nonce = self.next_nonce12();
+                let salt = self.next_salt16()?;
+                let nonce = self.next_nonce12()?;
                 encrypt_file_xodenc2(&plain, npw, salt, nonce)?
             } else {
                 plain
@@ -1755,9 +1769,9 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
         if self.data_key.is_some() {
             return Ok(());
         }
-        let dk = self.next_key32();
-        let salt = self.next_salt16();
-        let nonce = self.next_nonce12();
+        let dk = self.next_key32()?;
+        let salt = self.next_salt16()?;
+        let nonce = self.next_nonce12()?;
         let (protector, secret) = if let Some(ref pw) = self.options.password {
             ("password", password_passphrase(pw))
         } else if let Some(ref ak) = self.options.application_key {
@@ -1785,59 +1799,58 @@ impl<S: StorageBackend + WritableStorage> XodEngine<S> {
 
     fn maybe_encrypt_raw(&mut self, plain: &[u8]) -> Result<Vec<u8>> {
         if let Some(pw) = self.options.password.clone() {
-            let salt = self.next_salt16();
-            let nonce = self.next_nonce12();
+            let salt = self.next_salt16()?;
+            let nonce = self.next_nonce12()?;
             encrypt_file_xodenc2(plain, &pw, salt, nonce)
         } else {
             Ok(plain.to_vec())
         }
     }
 
-    fn next_entropy_block(&mut self) -> [u8; 32] {
-        self.entropy_counter = self.entropy_counter.wrapping_add(1);
-        let mut h = Sha256::new();
-        h.update(self.options.entropy_seed.to_le_bytes());
-        h.update(self.entropy_counter.to_le_bytes());
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            h.update(nanos.to_le_bytes());
+    fn next_entropy_block(&mut self) -> Result<[u8; 32]> {
+        if let Some(seed) = self.options.entropy_seed {
+            self.entropy_counter = self.entropy_counter.wrapping_add(1);
+            let mut h = Sha256::new();
+            h.update(seed.to_le_bytes());
+            h.update(self.entropy_counter.to_le_bytes());
+            let digest = h.finalize();
+            let mut out = [0u8; 32];
+            out.copy_from_slice(&digest);
+            Ok(out)
+        } else {
+            let mut out = [0u8; 32];
+            getrandom::getrandom(&mut out)
+                .map_err(|e| XodError::Crypto(format!("OS CSPRNG failed: {e}")))?;
+            Ok(out)
         }
-        let digest = h.finalize();
-        let mut out = [0u8; 32];
-        out.copy_from_slice(&digest);
-        out
     }
 
-    fn next_key32(&mut self) -> [u8; 32] {
+    fn next_key32(&mut self) -> Result<[u8; 32]> {
         self.next_entropy_block()
     }
 
-    fn next_salt16(&mut self) -> [u8; 16] {
-        let b = self.next_entropy_block();
+    fn next_salt16(&mut self) -> Result<[u8; 16]> {
+        let b = self.next_entropy_block()?;
         let mut s = [0u8; 16];
         s.copy_from_slice(&b[0..16]);
-        s
+        Ok(s)
     }
 
-    fn next_nonce12(&mut self) -> [u8; 12] {
-        let b = self.next_entropy_block();
+    fn next_nonce12(&mut self) -> Result<[u8; 12]> {
+        let b = self.next_entropy_block()?;
         let mut n = [0u8; 12];
         n.copy_from_slice(&b[0..12]);
-        n
+        Ok(n)
     }
 
-    fn next_uuid_v4(&mut self) -> String {
-        let mut b = self.next_salt16();
+    fn next_uuid_v4(&mut self) -> Result<String> {
+        let mut b = self.next_salt16()?;
         b[6] = (b[6] & 0x0f) | 0x40;
         b[8] = (b[8] & 0x3f) | 0x80;
-        format!(
+        Ok(format!(
             "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
             b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
-        )
+        ))
     }
 }
 

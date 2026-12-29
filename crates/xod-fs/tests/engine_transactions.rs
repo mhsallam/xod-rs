@@ -652,3 +652,124 @@ fn xod_context_high_level_api_and_exclusive_lock() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn default_entropy_uses_csprng_and_seed_opt_in_is_deterministic() {
+    use xod_core::MemoryStorage;
+
+    let make_secret_db = |seed: Option<u64>| -> Vec<u8> {
+        let mut eng = XodEngine::open_or_create(
+            MemoryStorage::new(),
+            EngineOptions {
+                db_name: "sec".to_string(),
+                encoding: Encoding::Xml,
+                application_key: Some("app-k".to_string()),
+                entropy_seed: seed,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        eng.register_table(TableSpec {
+            table_name: "Sec.Vault".to_string(),
+            entity_name: "Vault".to_string(),
+            columns: vec![
+                ColumnSpec::new("Id", ColumnType::Int).key().autonumber(),
+                ColumnSpec::new("Secret", ColumnType::Text).crypto(CryptoSpec::Aes256),
+            ],
+            cascades: vec![],
+        })
+        .unwrap();
+        eng.insert_raw("Vault", fields(&[("Secret", Some("top-secret"))]))
+            .unwrap();
+        eng.storage().read_file("sec.xod").unwrap()
+    };
+
+    // Default (None): OS CSPRNG produces distinct keys/salts/nonces across instances.
+    let root_a = make_secret_db(None);
+    let root_b = make_secret_db(None);
+    assert_ne!(root_a, root_b, "CSPRNG default must not emit identical PropertyKey wraps");
+
+    // Explicit seed: reproducible for deterministic tests.
+    let det_a = make_secret_db(Some(42));
+    let det_b = make_secret_db(Some(42));
+    assert_eq!(det_a, det_b);
+}
+
+#[test]
+fn change_password_none_refused_without_application_key_when_aes256_exists() {
+    let tmp = std::env::temp_dir().join("xod_rs_refuse_loose_aes256_test");
+    let _ = fs::remove_dir_all(&tmp);
+
+    let mut eng = XodEngine::open_or_create(
+        FsStorage::new(&tmp).with_sync(true),
+        EngineOptions {
+            db_name: "vault".to_string(),
+            encoding: Encoding::Xml,
+            password: Some("strong-pw".to_string()),
+            application_key: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    eng.register_table(TableSpec {
+        table_name: "Sec.Item".to_string(),
+        entity_name: "Item".to_string(),
+        columns: vec![
+            ColumnSpec::new("Id", ColumnType::Int).key().autonumber(),
+            ColumnSpec::new("Token", ColumnType::Text).crypto(CryptoSpec::Aes256),
+        ],
+        cascades: vec![],
+    })
+    .unwrap();
+    eng.insert_raw("Item", fields(&[("Token", Some("secret-token"))]))
+        .unwrap();
+
+    // Removing password without application_key must be refused cleanly, leaving no .xpwlog.
+    let err = eng.change_password(None).unwrap_err();
+    assert!(
+        matches!(err, xod_core::XodError::Crypto(_)),
+        "expected Crypto error, got {err:?}"
+    );
+    assert!(
+        !tmp.join("password.xpwlog").exists(),
+        "refused change_password must not leave a password.xpwlog journal"
+    );
+
+    // Database remains intact under original password.
+    let db = open_dir(
+        &tmp,
+        OpenOptions {
+            password: Some("strong-pw"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(db.secrets, vec!["secret-token"]);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn fs_lock_acquires_over_stale_lock_file_from_dead_process() {
+    let tmp = std::env::temp_dir().join("xod_rs_stale_lock_test");
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    // Simulate a crashed process that left xod.lock behind on disk.
+    let lock_file = tmp.join("xod.lock");
+    fs::write(&lock_file, "pid=999999\n").unwrap();
+
+    {
+        let _lock = FsLock::acquire(&tmp).expect("must acquire over unlocked stale xod.lock");
+        assert!(
+            FsLock::acquire(&tmp).is_err(),
+            "second concurrent acquire must fail while lock is held"
+        );
+    }
+
+    // Re-acquiring after drop succeeds cleanly.
+    let _lock2 = FsLock::acquire(&tmp).expect("must re-acquire after previous lock dropped");
+    drop(_lock2);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

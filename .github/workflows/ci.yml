@@ -16,17 +16,30 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: xod-rs
     steps:
       - uses: actions/checkout@v4
+        with:
+          path: xod-rs
+      - uses: actions/checkout@v4
+        with:
+          repository: mhsallam/xod
+          path: xod2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
           targets: wasm32-unknown-unknown
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Unit & integration tests
-        run: cargo test --workspace --lib --bins --release
-      - name: Engine transaction & write interop tests
-        run: cargo test -p xod-fs --test engine_transactions --release
-      - name: Check wasm32 target
-        run: cargo check --target wasm32-unknown-unknown -p xod-wasm --release
+      - name: Full workspace & conformance test suite
+        run: cargo test --workspace --release
+      - name: Check wasm32 targets
+        run: |
+          cargo check --target wasm32-unknown-unknown -p xod-wasm --release
+          cargo check --target wasm32-unknown-unknown -p xod-core --no-default-features --release
+          cargo check --target wasm32-unknown-unknown -p xod-core --release

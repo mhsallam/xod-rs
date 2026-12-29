@@ -415,15 +415,12 @@ impl SqlInterval {
             Some(r) => (true, r),
             None => (false, s.strip_prefix('+').unwrap_or(s)),
         };
-        let (days, hms_part) = if let Some(colon) = rest.find(':') {
-            if let Some(dot) = rest[..colon].find('.') {
-                let d: i64 = rest[..dot].parse().ok()?;
-                (d, &rest[dot + 1..])
-            } else {
-                (0, rest)
-            }
+        let colon = rest.find(':')?;
+        let (days, hms_part) = if let Some(dot) = rest[..colon].find('.') {
+            let d: i64 = rest[..dot].parse().ok()?;
+            (d, &rest[dot + 1..])
         } else {
-            return None;
+            (0, rest)
         };
         let (hms, frac) = match hms_part.split_once('.') {
             Some((a, b)) => (a, Some(b)),

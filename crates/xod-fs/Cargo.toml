@@ -12,6 +12,7 @@ categories = ["database-implementations", "filesystem"]
 description = "Local filesystem storage, exclusive locking, backup, and .xodx archive support for XOD"
 
 [dependencies]
+fs4.workspace = true
 xod-core = { workspace = true, features = ["write"] }
 
 [dev-dependencies]
